@@ -38,6 +38,12 @@ router.post("/request-upgrade", protect, async (req, res) => {
     if (user.role === "admin" || user.role === "distributor") {
       return res.status(400).json({ success: false, message: "Aap already highest rank par hain." })
     }
+    if (user.rankLocked) {
+      return res.status(403).json({
+        success: false,
+        message: "Admin ne aapka rank fixed/lock kar rakha hai. Self-upgrade allowed nahi hai.",
+      })
+    }
 
     const status = await getRankStatus(user._id)
     if (!status.nextRole) {
@@ -112,7 +118,7 @@ router.post("/admin/run-weekly-check", protect, allowRoles("admin"), async (req,
 /* ── PUT /api/rank/admin/set-role/:id — Admin manually promotes/demotes single-ID rank ── */
 router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res) => {
   try {
-    const { targetRole } = req.body
+    const { targetRole, rankLocked } = req.body
     if (!["user", "seller", "super_ds", "distributor"].includes(targetRole)) {
       return res.status(400).json({ success: false, message: "Invalid targetRole" })
     }
@@ -120,8 +126,12 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
     const target = await User.findById(req.params.id)
     if (!target || target.isDeleted) return res.status(404).json({ success: false, message: "User not found" })
     if (target.role === "admin") return res.status(400).json({ success: false, message: "Admin rank cannot be changed" })
+
+    if (rankLocked !== undefined) target.rankLocked = Boolean(rankLocked)
+
     if (target.role === targetRole) {
-      return res.json({ success: true, user: target, message: "User is already at this rank" })
+      if (rankLocked !== undefined) await target.save()
+      return res.json({ success: true, user: target, message: "Rank & lock status updated" })
     }
 
     const rankOrder = { user: 1, seller: 2, super_ds: 3, distributor: 4 }
@@ -139,7 +149,7 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
 
     res.json({
       success: true,
-      user: { _id: target._id, name: target.name, role: target.role, rankUpdatedAt: target.rankUpdatedAt },
+      user: { _id: target._id, name: target.name, role: target.role, rankLocked: target.rankLocked, rankUpdatedAt: target.rankUpdatedAt },
       message: `Rank updated to ${targetRole} (ID ${target.name} preserved)`,
     })
   } catch (err) {

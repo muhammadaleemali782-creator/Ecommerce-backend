@@ -1808,7 +1808,7 @@ app.get(
       })
         .select(
           "name fullName email role phone address parentId isBlocked isDeleted blockedAt deletedAt createdAt " +
-          "isVendor canCreateUsers canCreateDS drpWallet vendorWallet royaltyWallet rankUpdatedAt downgradedAt"
+          "isVendor canCreateUsers canCreateDS rankLocked drpWallet vendorWallet royaltyWallet rankUpdatedAt downgradedAt"
         )
         .sort({ createdAt: -1 })
         .lean()
@@ -1839,10 +1839,11 @@ app.put(
         return res.status(400).json({ message: "Admin permissions cannot be modified here" })
       }
 
-      const { isVendor, canCreateUsers, canCreateDS } = req.body
+      const { isVendor, canCreateUsers, canCreateDS, rankLocked } = req.body
       if (isVendor !== undefined) target.isVendor = Boolean(isVendor)
       if (canCreateUsers !== undefined) target.canCreateUsers = Boolean(canCreateUsers)
       if (canCreateDS !== undefined) target.canCreateDS = Boolean(canCreateDS)
+      if (rankLocked !== undefined) target.rankLocked = Boolean(rankLocked)
 
       await target.save()
 
@@ -1854,6 +1855,7 @@ app.put(
           isVendor: target.isVendor,
           canCreateUsers: target.canCreateUsers,
           canCreateDS: target.canCreateDS,
+          rankLocked: target.rankLocked,
         },
         message: "Permissions updated successfully",
       })
@@ -2468,7 +2470,9 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
     console.log("🔥 APPROVE REQUEST ID =", req.params.id)
     console.log("🔥 USER =", req.user?.id, req.user?.role)
 
-    const { productIds, assignAllProducts } = req.body
+    const { productIds, assignAllProducts, overrideRole, lockRank } = req.body
+    const ALLOWED_ROLES = ["user", "seller", "super_ds", "distributor"]
+    const chosenOverrideRole = ALLOWED_ROLES.includes(overrideRole) ? overrideRole : null
 
     const request = await UserRequest.findById(req.params.id)
     if (!request) return res.status(404).json({ message: "Request not found" })
@@ -2485,11 +2489,13 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
       if (!targetUser || targetUser.isDeleted) {
         return res.status(404).json({ message: "Target user not found" })
       }
-      if (!["seller", "super_ds", "distributor"].includes(request.targetRole)) {
+      const effectiveRole = chosenOverrideRole || request.targetRole
+      if (!ALLOWED_ROLES.includes(effectiveRole)) {
         return res.status(400).json({ message: "Invalid targetRank in request" })
       }
 
-      await applyRankTransition(targetUser, request.targetRole, { isDowngrade: false })
+      if (lockRank !== undefined) targetUser.rankLocked = Boolean(lockRank)
+      await applyRankTransition(targetUser, effectiveRole, { isDowngrade: false })
 
       request.status = "approved"
       request.approvedAt = new Date()
@@ -2498,7 +2504,7 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
       request.createdUserEmail = targetUser.email
       await request.save()
 
-      const rankDisplay = request.targetRole === "seller" ? "Direct Seller (DS)" : request.targetRole === "super_ds" ? "Super DS" : "Distributor"
+      const rankDisplay = effectiveRole === "user" ? "User (Customer)" : effectiveRole === "seller" ? "Direct Seller (DS)" : effectiveRole === "super_ds" ? "Super DS" : "Distributor"
       try {
         await createNotif(
           targetUser._id,
@@ -2571,8 +2577,10 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
       }
     }
 
-    // ⭐ Auto name generate based on actual parent
-    const autoName = await generateUserId(request.type, User, parentName)
+    const effectiveRole = chosenOverrideRole || request.type
+
+    // ⭐ Auto name generate based on actual parent & Admin-decided role
+    const autoName = await generateUserId(effectiveRole, User, parentName)
 
     const tempPass = crypto.randomBytes(4).toString("hex")
     const hashed = await bcrypt.hash(tempPass, 10)
@@ -2596,7 +2604,8 @@ else if (request.assignAllProducts) {
       name: autoName,
       email: finalEmail,
       password: hashed,
-      role: request.type,
+      role: effectiveRole,
+      rankLocked: Boolean(lockRank),
       parentId: actualParentId,   // ⭐ selected member ke niche create hoga
       mustChangePassword: true,
       assignedProducts,

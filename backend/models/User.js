@@ -127,6 +127,12 @@ const userSchema = new mongoose.Schema(
       default: true
     },
 
+    // When true, Admin keeps this user permanently fixed at their current rank (blocks self-upgrade & weekly downgrade)
+    rankLocked: {
+      type: Boolean,
+      default: false
+    },
+
     /* ================= SINGLE-ID RANK & WEEKLY MAINTENANCE ================= */
     rankUpdatedAt: {
       type: Date,

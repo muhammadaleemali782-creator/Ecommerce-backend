@@ -113,9 +113,10 @@ export const getWeeklyAchievedPPC = async (user, windowStart, windowEnd, product
 /* ── Build complete rank, upgrade & weekly maintenance status for a user ── */
 export const getRankStatus = async (userId) => {
   const user = await User.findById(userId).select(
-    "_id name fullName role rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS"
+    "_id name fullName role rankLocked rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS"
   )
   if (!user) throw new Error("User not found")
+  const rankLocked = Boolean(user.rankLocked)
 
   const settings = await PPCSettings.getSettings()
   const rules = settings?.rankRules || {}
@@ -154,7 +155,7 @@ export const getRankStatus = async (userId) => {
     }
   }
 
-  const eligibleForUpgrade = Boolean(nextRole && (requiredOrderPPC === 0 || qualifyingOrderId))
+  const eligibleForUpgrade = Boolean(!rankLocked && nextRole && (requiredOrderPPC === 0 || qualifyingOrderId))
 
   const pendingRequest = nextRole
     ? await UserRequest.findOne({
@@ -195,6 +196,7 @@ export const getRankStatus = async (userId) => {
     systemId: user.name,
     currentRole: user.role,
     currentRoleLabel: RANK_LABELS[user.role] || user.role,
+    rankLocked,
     nextRole,
     nextRoleLabel: nextRole ? RANK_LABELS[nextRole] : null,
     requiredOrderPPC,
@@ -249,6 +251,7 @@ export const checkAndRunWeeklyRankMaintenance = async ({ force = false } = {}) =
 
   const candidates = await User.find({
     role: { $in: ["distributor", "super_ds"] },
+    rankLocked: { $ne: true },
     isDeleted: { $ne: true },
     isBlocked: { $ne: true },
   })

@@ -293,7 +293,7 @@ router.get("/me", auth, async (req, res) => {
     const user = await User.findById(req.user.id)
       .select(
         "name fullName email role phone address parentId coinBalance walletBalance " +
-        "isVendor canCreateUsers canCreateDS drpWallet totalDRPEarned totalDRPWithdrawn " +
+        "isVendor canCreateUsers canCreateDS rankLocked drpWallet totalDRPEarned totalDRPWithdrawn " +
         "vendorWallet totalVendorEarned totalVendorWithdrawn royaltyWallet totalRoyaltyEarned totalRoyaltyWithdrawn " +
         "rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS createdAt"
       )
