@@ -48,7 +48,10 @@ const saveCommission = async ({
   fromUser, toUser, orderId,
   ppcCount, ppcBaseRate,
   positionType, percentageShare,
-  rupeeValue, walletType, level,
+  rupeeValue,
+  drpGross = 0,
+  discountGiven = 0,
+  walletType, level,
   isUserOrder = false,
   chainInfo = {},
 }) => {
@@ -59,8 +62,8 @@ const saveCommission = async ({
   if (commissionType === "vendor") {
     if (recipient.role === "admin") return
   } else if (commissionType === "drp") {
-    if (recipient.role !== "seller") {
-      console.log(`🚫 DRP Skipped: ${recipient.name} (${recipient.role}) — DRP is strictly for DS (seller)`)
+    if (!["seller", "super_ds"].includes(recipient.role)) {
+      console.log(`🚫 DRP Skipped: ${recipient.name} (${recipient.role}) — DRP is strictly for DS / direct Super DS`)
       return
     }
   } else {
@@ -78,6 +81,7 @@ const saveCommission = async ({
       ppcCount, ppcBaseRate,
       positionType, percentageShare,
       rupeeValue, amount: rupeeValue,
+      drpGross, discountGiven,
       level, status: "approved",
       walletType,
       isUserOrder,
@@ -178,15 +182,17 @@ export const shapeProductForRole = (product, role, settings = null) => {
   const obj = typeof product.toObject === "function" ? product.toObject() : { ...product }
   if (role !== "admin") delete obj.vendorBasePrice
 
-  if (role === "admin" || role === "seller") {
+  if (role === "admin" || role === "seller" || role === "super_ds") {
     const drp = resolveProductDRP(obj, settings)
     obj.effectiveDrpType   = drp.drpType
     obj.effectiveDrpValue  = drp.drpValue
     obj.effectiveDrpRupees = drp.drpRupees
     obj.isCustomDrp        = drp.isCustomDrp
-    if (role === "seller") {
+    if (role === "seller" || role === "super_ds") {
       obj.drpType  = drp.drpType
       obj.drpValue = drp.drpValue
+    }
+    if (role === "seller") {
       delete obj.ppcReward
     }
     return obj
@@ -199,7 +205,7 @@ export const shapeProductForRole = (product, role, settings = null) => {
   delete obj.effectiveDrpRupees
   delete obj.isCustomDrp
 
-  if (role !== "super_ds" && role !== "distributor") {
+  if (role !== "distributor") {
     delete obj.ppcReward
   }
   return obj
@@ -208,7 +214,7 @@ export const shapeProductForRole = (product, role, settings = null) => {
 export const sanitizeOrderItemsForRole = (items, role) => {
   if (!Array.isArray(items) || role === "admin") return items
   const hidePPC = role === "seller" || role === "user"
-  const hideDRP = role !== "seller"
+  const hideDRP = !["seller", "super_ds"].includes(role)
   return items.map((item) => {
     const clean = typeof item?.toObject === "function" ? item.toObject() : { ...item }
     if (hidePPC) delete clean.ppcReward
@@ -216,15 +222,18 @@ export const sanitizeOrderItemsForRole = (items, role) => {
       delete clean.drpType
       delete clean.drpValue
       delete clean.drpRupees
+      delete clean.drpGross
+      delete clean.drpNet
     }
     return clean
   })
 }
 
-/* ── Compute totalPPC, totalDRP, and per-vendor payouts from order items ── */
+/* ── Compute totalPPC, grossDRP, discountTotal, net totalDRP, and per-vendor payouts ── */
 const computeOrderTotals = async (order, settings) => {
   let totalPPC = 0
-  let totalDRP = 0
+  let grossDRP = 0
+  let totalDiscount = 0
   const vendorMap = new Map()
 
   const items = Array.isArray(order.items) ? order.items : []
@@ -253,9 +262,12 @@ const computeOrderTotals = async (order, settings) => {
         : Number(item.ppcReward ?? 1)
       totalPPC += Math.max(0, ppcUnit) * qty
 
-      const unitPrice = Number(item.price ?? product?.price ?? 0)
+      const unitPrice = Number(product?.price ?? item.price ?? 0)
       const { rawRupees } = resolveProductDRP({ ...(product || {}), price: unitPrice }, settings)
-      totalDRP += rawRupees * qty
+      const itemGrossDRP = rawRupees * qty
+      const itemDisc = Math.min(itemGrossDRP, unitPrice * qty, Math.max(0, Number(item.sellerDiscount || item.discount || 0)))
+      grossDRP += itemGrossDRP
+      totalDiscount += itemDisc
 
       if (product?.vendorId && Number(product.vendorBasePrice || 0) > 0) {
         const vKey = String(product.vendorId)
@@ -266,12 +278,19 @@ const computeOrderTotals = async (order, settings) => {
   } else {
     totalPPC = 1
     const orderTotal = Number(order.total || 0)
-    totalDRP = defDrpType === "fixed" ? defDrpVal : ((orderTotal * defDrpVal) / 100)
+    grossDRP = defDrpType === "fixed" ? defDrpVal : ((orderTotal * defDrpVal) / 100)
+    totalDiscount = Math.min(grossDRP, Math.max(0, Number(order.discountTotal || 0)))
   }
+
+  const roundedGrossDRP = Math.round(grossDRP * 100) / 100
+  const roundedDiscount = Math.round(Math.min(roundedGrossDRP, totalDiscount) * 100) / 100
+  const roundedNetDRP   = Math.max(0, Math.round((roundedGrossDRP - roundedDiscount) * 100) / 100)
 
   return {
     totalPPC: Math.round(totalPPC * 100) / 100,
-    totalDRP: Math.round(totalDRP * 100) / 100,
+    grossDRP: roundedGrossDRP,
+    totalDiscount: roundedDiscount,
+    totalDRP: roundedNetDRP,
     vendorMap,
   }
 }
@@ -296,7 +315,7 @@ export const createPPCCommissionFromOrder = async (order) => {
     const settings = await PPCSettings.getSettings()
     const ppcRate  = Number(settings.basePPCValue || 40)
 
-    const { totalPPC, totalDRP, vendorMap } = await computeOrderTotals(order, settings)
+    const { totalPPC, grossDRP, totalDiscount, totalDRP, vendorMap } = await computeOrderTotals(order, settings)
 
     // ── 1. VENDOR BASE PAYOUTS (idempotent per order, atomic $inc) ──
     const existingVendor = await Commission.findOne({ orderId: order._id, commissionType: "vendor" }).lean()
@@ -392,6 +411,7 @@ export const createPPCCommissionFromOrder = async (order) => {
     }
 
     const dsNode = sellerDoc.role === "seller" ? sellerDoc : null
+    const drpEarner = ["seller", "super_ds"].includes(sellerDoc.role) ? sellerDoc : null
 
     const directSuperDS = sellerDoc.role === "super_ds"
       ? sellerDoc
@@ -415,30 +435,32 @@ export const createPPCCommissionFromOrder = async (order) => {
       isUserOrder,
     }
 
-    // ── 4. DS DRP COMMISSION (ONLY when direct seller is "seller" / DS; ZERO PPC for DS!) ──
-    if (dsNode && totalDRP > 0) {
+    // ── 4. DIRECT SELLER (DS or Direct Super DS) DRP COMMISSION (Gross DRP minus Customer Discount) ──
+    if (drpEarner && (totalDRP > 0 || totalDiscount > 0)) {
       const effectivePct = order.total > 0 ? Math.round((totalDRP / order.total) * 10000) / 100 : (settings.drpDefaultValue ?? 10)
       const saved = await saveCommission({
         commissionType:  "drp",
         fromUser:        order.userId || order.sellerId,
-        toUser:          dsNode._id,
+        toUser:          drpEarner._id,
         orderId:         order._id,
         ppcCount:        0,
         ppcBaseRate:     ppcRate,
         positionType:    "ds_drp",
         percentageShare: effectivePct,
         rupeeValue:      totalDRP,
+        drpGross:        grossDRP,
+        discountGiven:   totalDiscount,
         walletType:      "drpWallet",
         level:           1,
         isUserOrder,
         chainInfo,
       })
 
-      if (saved) {
-        await User.findByIdAndUpdate(dsNode._id, {
+      if (saved && totalDRP > 0) {
+        await User.findByIdAndUpdate(drpEarner._id, {
           $inc: { drpWallet: totalDRP, totalDRPEarned: totalDRP }
         })
-        console.log(`💵 DS DRP: ${dsNode.name} → ₹${totalDRP} → drpWallet (0 PPC per rule)`)
+        console.log(`💵 ${drpEarner.role === "super_ds" ? "Super DS" : "DS"} DRP: ${drpEarner.name} → ₹${totalDRP} (Gross ₹${grossDRP} - Disc ₹${totalDiscount}) → drpWallet`)
       }
     }
 
@@ -629,7 +651,7 @@ export const getMyPPCWallet = async (req, res) => {
     const allCommissions = await Commission.find({ toUser: user._id, status: { $ne: "rejected" } })
       .populate("fromUser", "name role fullName")
       .populate("toUser",   "name role fullName")
-      .populate("orderId",  "items total createdAt")
+      .populate("orderId",  "items total subtotal discountTotal drpGrossTotal drpNetTotal createdAt")
       .sort({ createdAt: 1 })
       .lean()
 
@@ -737,11 +759,18 @@ export const getMyPPCWallet = async (req, res) => {
           const reward = it.ppcReward !== undefined
             ? it.ppcReward
             : (productMap.get(String(pId)) || productMap.get(pName.trim().toLowerCase()) || 1)
-          return { ...it, productName: pName, title: pName, name: pName, ppcReward: reward, qty: it.qty || 1 }
+          const itemOut = { ...it, productName: pName, title: pName, name: pName, qty: it.qty || 1 }
+          if (user.role !== "seller") itemOut.ppcReward = reward
+          else delete itemOut.ppcReward
+          return itemOut
         }),
         ppcCount:        h.ppcCount || 0,
         remainingPPC:    h.remainingPPC || 0,
         rupeeValue:      h.rupeeValue || 0,
+        drpGross:        Number(h.drpGross || h.orderId?.drpGrossTotal || h.rupeeValue || 0),
+        discountGiven:   Number(h.discountGiven || h.orderId?.discountTotal || 0),
+        orderSubtotal:   Number(h.orderId?.subtotal || h.orderId?.total || 0),
+        orderTotal:      Number(h.orderId?.total || 0),
         positionType:    h.positionType || "direct",
         sourceRole:      isFromUser ? "user" : "seller",
         sourceLabel:     isFromUser ? "Direct User" : "Direct Seller",
@@ -755,6 +784,13 @@ export const getMyPPCWallet = async (req, res) => {
         walletLabel:     walletLabelFor(h),
         earnedAt:        h.createdAt,
       })
+    }
+
+    const drpComms = cashComms.filter(c => c.commissionType === "drp")
+    const drpSummary = {
+      grossDRPEarned:     Math.round(drpComms.reduce((s, c) => s + Number(c.drpGross || c.rupeeValue || 0), 0) * 100) / 100,
+      totalDiscountGiven: Math.round(drpComms.reduce((s, c) => s + Number(c.discountGiven || 0), 0) * 100) / 100,
+      netDRPEarned:       Math.round(drpComms.reduce((s, c) => s + Number(c.rupeeValue || 0), 0) * 100) / 100,
     }
 
     const calcAvgPct = (comms) => {
@@ -777,6 +813,7 @@ export const getMyPPCWallet = async (req, res) => {
       drpWallet:        user.drpWallet || 0,
       totalDRPEarned:   user.totalDRPEarned || 0,
       totalDRPWithdrawn:user.totalDRPWithdrawn || 0,
+      drpSummary,
       vendorWallet:     user.vendorWallet || 0,
       totalVendorEarned:user.totalVendorEarned || 0,
       royaltyWallet:    user.royaltyWallet || 0,
@@ -865,16 +902,14 @@ export const getMyPPCWallet = async (req, res) => {
         withdrawable: true,
         note: "Neeche wale Super DS ki sales se mila parent PPC share",
       }
-      if ((user.drpWallet || 0) > 0) {
-        response.wallets.drpWallet = {
-          label: "Prior DS DRP Cash Wallet",
-          isCash: true,
-          ppcCount: 0,
-          rupeeBalance: user.drpWallet,
-          estimatedValue: user.drpWallet,
-          withdrawable: true,
-          note: "DS rank se bacha DRP cash ₹ (ab Super DS par PPC milta hai)",
-        }
+      response.wallets.drpWallet = {
+        label: "DRP Cash Wallet (Direct Sale)",
+        isCash: true,
+        ppcCount: 0,
+        rupeeBalance: user.drpWallet || 0,
+        estimatedValue: user.drpWallet || 0,
+        withdrawable: true,
+        note: "Direct sell par mila DRP cash ₹ (customer discount yahin se cut hota hai) + team/sales par PPC!",
       }
       if ((user.sellerWallet || 0) > 0) {
         response.wallets.distBalanceWallet = {

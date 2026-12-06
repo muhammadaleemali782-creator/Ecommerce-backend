@@ -53,6 +53,17 @@ const commissionSchema = new mongoose.Schema(
       type: Number,
       default: 0
     },
+
+    // DRP breakdown before & after DS/Super DS discount
+    drpGross: {
+      type: Number,
+      default: 0
+    },
+
+    discountGiven: {
+      type: Number,
+      default: 0
+    },
     
     // Legacy fields
     amount: { type: Number, default: 0 },

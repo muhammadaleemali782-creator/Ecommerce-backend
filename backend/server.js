@@ -109,7 +109,7 @@ import { generateUserId } from "./utils/generateUserId.js"
 import withdrawalRoutes from "./routes/withdrawal.routes.js"
 import rewardClaimRoutes from "./routes/rewardClaim.routes.js"
 import ppcSettingsRoutes from "./routes/ppcSettings.routes.js"
-import { createPPCCommissionFromOrder, getMyPPCWallet, shapeProductForRole } from "./commission/ppcCommission.controller.js"
+import { createPPCCommissionFromOrder, getMyPPCWallet, shapeProductForRole, sanitizeOrderItemsForRole } from "./commission/ppcCommission.controller.js"
 
 // 🔔 NOTIFICATIONS
 import notificationRoutes from "./routes/notifications.js"
@@ -3520,6 +3520,11 @@ app.get("/api/invoice/:orderId", protect, async (req, res) => {
       .populate("distributorId", "name fullName email phone")
       .lean()
     if (!order) return res.status(404).json({ message: "Order not found" })
+    order.items = sanitizeOrderItemsForRole(order.items, req.user.role)
+    if (!["admin", "seller", "super_ds"].includes(req.user.role)) {
+      delete order.drpGrossTotal
+      delete order.drpNetTotal
+    }
     res.json(order)
   } catch (err) {
     res.status(500).json({ message: err.message })

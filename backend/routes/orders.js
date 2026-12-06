@@ -4,8 +4,10 @@ import protect from "../middleware/auth.js"
 import allowRoles from "../middleware/allowRoles.js"
 import Order from "../models/Order.js"
 import User from "../models/User.js"
+import Product from "../models/Product.js"
+import PPCSettings from "../models/PPCSettings.js"
 import Commission from "../commission/commission.model.js"
-import { createPPCCommissionFromOrder, sanitizeOrderItemsForRole } from "../commission/ppcCommission.controller.js"
+import { createPPCCommissionFromOrder, resolveProductDRP, sanitizeOrderItemsForRole } from "../commission/ppcCommission.controller.js"
 import {
   notifyNewOrder,
   notifyDistApproved,
@@ -117,12 +119,78 @@ router.post("/", protect, async (req, res) => {
       placedById: me._id, placedByName: me.name, placedByRole: me.role,
     } : { placedById: me._id, placedByName: me.name, placedByRole: me.role }
 
+    // ── Server-verified item pricing, per-product DRP & DS/Super DS Customer Discount ──
+    const canGiveDiscount = ["seller", "super_ds"].includes(me.role)
+    const rawItems = Array.isArray(orderBody.items) ? orderBody.items : []
+    let sanitizedItems = rawItems
+    let subtotal = Number(orderBody.total || 0)
+    let discountTotal = 0
+    let drpGrossTotal = 0
+    let drpNetTotal = 0
+
+    if (rawItems.length > 0) {
+      const pids = rawItems.map(i => i.productId || i._id || i.product).filter(Boolean)
+      const [dbProds, ppcSettings] = await Promise.all([
+        pids.length ? Product.find({ _id: { $in: pids } }).select("price ppcReward drpType drpValue title").lean() : [],
+        PPCSettings.getSettings(),
+      ])
+      const prodMap = new Map(dbProds.map(p => [String(p._id), p]))
+
+      subtotal = 0
+      sanitizedItems = rawItems.map((it) => {
+        const pid = it.productId || it._id || it.product
+        const prod = pid ? prodMap.get(String(pid)) : null
+        const qty = Math.max(1, Number(it.qty || it.quantity || 1))
+        const unitPrice = prod ? Number(prod.price) : Math.max(0, Number(it.price || 0))
+        const lineSubtotal = Math.round(unitPrice * qty * 100) / 100
+        const { rawRupees } = resolveProductDRP({ ...(prod || {}), price: unitPrice }, ppcSettings)
+        const lineDrpGross = Math.round(rawRupees * qty * 100) / 100
+        const requestedDisc = canGiveDiscount ? Math.max(0, Number(it.sellerDiscount || it.discount || 0)) : 0
+        const lineDiscount = Math.round(Math.min(requestedDisc, lineDrpGross, lineSubtotal) * 100) / 100
+        const lineDrpNet = Math.max(0, Math.round((lineDrpGross - lineDiscount) * 100) / 100)
+        const lineTotal = Math.max(0, Math.round((lineSubtotal - lineDiscount) * 100) / 100)
+
+        subtotal += lineSubtotal
+        discountTotal += lineDiscount
+        drpGrossTotal += lineDrpGross
+        drpNetTotal += lineDrpNet
+
+        return {
+          ...it,
+          productId: pid || it.productId,
+          productName: it.productName || prod?.title || it.title || it.name,
+          price: unitPrice,
+          qty,
+          subtotal: lineSubtotal,
+          sellerDiscount: lineDiscount,
+          drpGross: lineDrpGross,
+          drpNet: lineDrpNet,
+          total: lineTotal,
+        }
+      })
+      subtotal = Math.round(subtotal * 100) / 100
+      discountTotal = Math.round(discountTotal * 100) / 100
+      drpGrossTotal = Math.round(drpGrossTotal * 100) / 100
+      drpNetTotal = Math.round(drpNetTotal * 100) / 100
+    }
+
+    const finalOrderTotal = Math.max(0, Math.round((subtotal - discountTotal) * 100) / 100)
+
     const order = await Order.create({
       sellerId, userId,
       nearestSellerId: null,
       distributorId:   nearestDistId || null,
       status:          "pending",
-      ...behalfFields, ...orderBody
+      ...behalfFields,
+      ...orderBody,
+      items:         sanitizedItems,
+      subtotal,
+      discountTotal,
+      drpGrossTotal,
+      drpNetTotal,
+      discountGivenById:   discountTotal > 0 ? me._id : null,
+      discountGivenByRole: discountTotal > 0 ? me.role : "",
+      total:         finalOrderTotal,
     })
 
     console.log("✅ ORDER CREATED:", order._id, "| dist:", nearestDistId)
@@ -143,6 +211,10 @@ router.post("/", protect, async (req, res) => {
 
     const safeOrder = populatedOrder || (typeof order.toObject === "function" ? order.toObject() : order)
     safeOrder.items = sanitizeOrderItemsForRole(safeOrder.items, me.role)
+    if (!["admin", "seller", "super_ds"].includes(me.role)) {
+      delete safeOrder.drpGrossTotal
+      delete safeOrder.drpNetTotal
+    }
     res.json(safeOrder)
   } catch (err) {
     console.error("❌ ORDER ERROR:", err)
@@ -492,8 +564,13 @@ router.get("/mine", protect, allowRoles("seller", "super_ds", "user"), async (re
       .lean()
 
     // ⭐ Note visibility filter — agar noteVisible false hai to hide karo
+    const hideOrderDRP = !["admin", "seller", "super_ds"].includes(req.user.role)
     const orders = rawOrders.map(o => {
       const obj = { ...o, items: sanitizeOrderItemsForRole(o.items, req.user.role) }
+      if (hideOrderDRP) {
+        delete obj.drpGrossTotal
+        delete obj.drpNetTotal
+      }
       if (!obj.distributorNoteVisible) {
         obj.distributorNote = ""
         obj.distributorRejectedNote = ""

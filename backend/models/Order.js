@@ -9,8 +9,14 @@ const orderSchema = new mongoose.Schema(
     distributorId:   { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
 
     // 🛒 ORDER DATA
-    items:        { type: Array,   default: [] },
-    total:        { type: Number,  required: true },
+    items:               { type: Array,   default: [] },
+    subtotal:            { type: Number,  default: 0 },
+    discountTotal:       { type: Number,  default: 0 },
+    drpGrossTotal:       { type: Number,  default: 0 },
+    drpNetTotal:         { type: Number,  default: 0 },
+    discountGivenById:   { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    discountGivenByRole: { type: String,  default: "" },
+    total:               { type: Number,  required: true },
     customerName: { type: String,  trim: true },
     phone:        { type: String,  trim: true },
     address:      { type: String,  trim: true },
