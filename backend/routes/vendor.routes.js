@@ -316,8 +316,13 @@ router.put("/admin/review/:id", protect, allowRoles("admin"), async (req, res) =
     if (mrp !== undefined && mrp !== "") product.mrp = Number(mrp) || 0
     if (discountBadge !== undefined) product.discountBadge = String(discountBadge).trim()
     if (ppcReward !== undefined && ppcReward !== "") product.ppcReward = Math.max(0, Number(ppcReward))
-    if (drpType !== undefined) product.drpType = ["percent", "fixed"].includes(drpType) ? drpType : null
-    if (drpValue !== undefined) product.drpValue = drpValue === "" || drpValue === null ? null : Math.max(0, Number(drpValue))
+    const parsedDrpVal = (drpValue !== undefined && drpValue !== "" && drpValue !== null) ? Math.max(0, Number(drpValue)) : null
+    if (drpValue !== undefined) product.drpValue = parsedDrpVal
+    if (drpType !== undefined) {
+      product.drpType = ["percent", "fixed"].includes(drpType) ? drpType : (parsedDrpVal !== null ? "fixed" : null)
+    } else if (parsedDrpVal !== null && !product.drpType) {
+      product.drpType = "fixed"
+    }
     if (category !== undefined) product.category = String(category).trim()
     if (description !== undefined) product.description = String(description).trim()
     product.vendorStatus = "approved"

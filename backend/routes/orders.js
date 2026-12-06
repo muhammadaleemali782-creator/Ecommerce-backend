@@ -5,7 +5,7 @@ import allowRoles from "../middleware/allowRoles.js"
 import Order from "../models/Order.js"
 import User from "../models/User.js"
 import Commission from "../commission/commission.model.js"
-import { createPPCCommissionFromOrder } from "../commission/ppcCommission.controller.js"
+import { createPPCCommissionFromOrder, sanitizeOrderItemsForRole } from "../commission/ppcCommission.controller.js"
 import {
   notifyNewOrder,
   notifyDistApproved,
@@ -139,8 +139,11 @@ router.post("/", protect, async (req, res) => {
       .populate("sellerId",      "name fullName email role phone")
       .populate("userId",        "name fullName email role phone")
       .populate("distributorId", "name fullName email role phone")
+      .lean()
 
-    res.json(populatedOrder || order)
+    const safeOrder = populatedOrder || (typeof order.toObject === "function" ? order.toObject() : order)
+    safeOrder.items = sanitizeOrderItemsForRole(safeOrder.items, me.role)
+    res.json(safeOrder)
   } catch (err) {
     console.error("❌ ORDER ERROR:", err)
     res.status(500).json({ msg: "Order creation failed" })
@@ -162,7 +165,7 @@ router.get("/pending", protect, allowRoles("distributor"), async (req, res) => {
       .lean()
     if (limit > 0) q = q.limit(limit)
     const orders = await q
-    res.json(orders)
+    res.json(orders.map(o => ({ ...o, items: sanitizeOrderItemsForRole(o.items, req.user.role) })))
   } catch (err) { res.status(500).json({ msg: err.message }) }
 })
 
@@ -463,7 +466,7 @@ router.get("/distributor", protect, allowRoles("distributor"), async (req, res) 
       .lean()
     if (limit > 0) q = q.limit(limit)
     const orders = await q
-    res.json(orders)
+    res.json(orders.map(o => ({ ...o, items: sanitizeOrderItemsForRole(o.items, req.user.role) })))
   } catch (err) { res.status(500).json({ msg: err.message }) }
 })
 
@@ -490,7 +493,7 @@ router.get("/mine", protect, allowRoles("seller", "super_ds", "user"), async (re
 
     // ⭐ Note visibility filter — agar noteVisible false hai to hide karo
     const orders = rawOrders.map(o => {
-      const obj = { ...o }
+      const obj = { ...o, items: sanitizeOrderItemsForRole(o.items, req.user.role) }
       if (!obj.distributorNoteVisible) {
         obj.distributorNote = ""
         obj.distributorRejectedNote = ""
@@ -570,7 +573,10 @@ router.get("/team", protect, allowRoles("seller", "super_ds", "distributor"), as
     if (limit > 0) q = q.limit(limit)
     const orders = await q
 
-    res.json({ orders, downline })
+    res.json({
+      orders: orders.map(o => ({ ...o, items: sanitizeOrderItemsForRole(o.items, req.user.role) })),
+      downline
+    })
   } catch (err) {
     console.error("Team orders error:", err)
     res.status(500).json({ msg: err.message })

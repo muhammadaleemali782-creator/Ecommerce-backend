@@ -155,6 +155,72 @@ const checkAndNotifyLevelUp = async (userId, walletKind, oldPPC, newPPC, actualR
   }
 }
 
+/* ── Shared per-product DRP resolver & role-based visibility shapers ── */
+export const resolveProductDRP = (product, settings = null) => {
+  const defType = settings?.drpDefaultType || "percent"
+  const defVal  = Number(settings?.drpDefaultValue ?? 10)
+  const isCustomDrp = product?.drpValue !== null && product?.drpValue !== undefined
+  const dType = product?.drpType || defType
+  const dVal  = isCustomDrp ? Math.max(0, Number(product.drpValue)) : Math.max(0, defVal)
+  const unitPrice = Number(product?.price ?? 0)
+  const rawRupees = dType === "fixed" ? dVal : ((unitPrice * dVal) / 100)
+  return {
+    drpType: dType,
+    drpValue: dVal,
+    rawRupees: Math.max(0, rawRupees),
+    drpRupees: Math.max(0, Math.round(rawRupees * 100) / 100),
+    isCustomDrp,
+  }
+}
+
+export const shapeProductForRole = (product, role, settings = null) => {
+  if (!product) return product
+  const obj = typeof product.toObject === "function" ? product.toObject() : { ...product }
+  if (role !== "admin") delete obj.vendorBasePrice
+
+  if (role === "admin" || role === "seller") {
+    const drp = resolveProductDRP(obj, settings)
+    obj.effectiveDrpType   = drp.drpType
+    obj.effectiveDrpValue  = drp.drpValue
+    obj.effectiveDrpRupees = drp.drpRupees
+    obj.isCustomDrp        = drp.isCustomDrp
+    if (role === "seller") {
+      obj.drpType  = drp.drpType
+      obj.drpValue = drp.drpValue
+      delete obj.ppcReward
+    }
+    return obj
+  }
+
+  delete obj.drpType
+  delete obj.drpValue
+  delete obj.effectiveDrpType
+  delete obj.effectiveDrpValue
+  delete obj.effectiveDrpRupees
+  delete obj.isCustomDrp
+
+  if (role !== "super_ds" && role !== "distributor") {
+    delete obj.ppcReward
+  }
+  return obj
+}
+
+export const sanitizeOrderItemsForRole = (items, role) => {
+  if (!Array.isArray(items) || role === "admin") return items
+  const hidePPC = role === "seller" || role === "user"
+  const hideDRP = role !== "seller"
+  return items.map((item) => {
+    const clean = typeof item?.toObject === "function" ? item.toObject() : { ...item }
+    if (hidePPC) delete clean.ppcReward
+    if (hideDRP) {
+      delete clean.drpType
+      delete clean.drpValue
+      delete clean.drpRupees
+    }
+    return clean
+  })
+}
+
 /* ── Compute totalPPC, totalDRP, and per-vendor payouts from order items ── */
 const computeOrderTotals = async (order, settings) => {
   let totalPPC = 0
@@ -188,16 +254,8 @@ const computeOrderTotals = async (order, settings) => {
       totalPPC += Math.max(0, ppcUnit) * qty
 
       const unitPrice = Number(item.price ?? product?.price ?? 0)
-      const dType = product?.drpType || defDrpType
-      const dVal  = (product?.drpValue !== null && product?.drpValue !== undefined)
-        ? Number(product.drpValue)
-        : defDrpVal
-
-      if (dVal > 0) {
-        totalDRP += dType === "fixed"
-          ? (dVal * qty)
-          : ((unitPrice * qty * dVal) / 100)
-      }
+      const { rawRupees } = resolveProductDRP({ ...(product || {}), price: unitPrice }, settings)
+      totalDRP += rawRupees * qty
 
       if (product?.vendorId && Number(product.vendorBasePrice || 0) > 0) {
         const vKey = String(product.vendorId)

@@ -109,7 +109,7 @@ import { generateUserId } from "./utils/generateUserId.js"
 import withdrawalRoutes from "./routes/withdrawal.routes.js"
 import rewardClaimRoutes from "./routes/rewardClaim.routes.js"
 import ppcSettingsRoutes from "./routes/ppcSettings.routes.js"
-import { createPPCCommissionFromOrder, getMyPPCWallet } from "./commission/ppcCommission.controller.js"
+import { createPPCCommissionFromOrder, getMyPPCWallet, shapeProductForRole } from "./commission/ppcCommission.controller.js"
 
 // 🔔 NOTIFICATIONS
 import notificationRoutes from "./routes/notifications.js"
@@ -823,8 +823,11 @@ app.get(
 
     // ⭐ Agar koi specific products assign nahi kiye to SAARE approved live products dikhao
     if (!distributor || !distributor.assignedProducts?.length) {
-      const allProducts = await Product.find(liveStoreFilter).sort({ createdAt: -1 })
-      return res.json(allProducts)
+      const [allProducts, ppcSettings] = await Promise.all([
+        Product.find(liveStoreFilter).sort({ createdAt: -1 }).lean(),
+        PPCSettings.getSettings(),
+      ])
+      return res.json(allProducts.map(p => shapeProductForRole(p, req.user.role, ppcSettings)))
     }
 
     query = {
@@ -877,9 +880,12 @@ if (req.user.role === "user") {
       console.log("ROLE:", req.user.role)
       console.log("QUERY:", query)
       
-      const dbProducts = await Product.find(query).sort({ createdAt: -1 })
+      const [dbProducts, ppcSettings] = await Promise.all([
+        Product.find(query).sort({ createdAt: -1 }).lean(),
+        PPCSettings.getSettings(),
+      ])
 
-      res.json(dbProducts)
+      res.json(dbProducts.map(p => shapeProductForRole(p, req.user.role, ppcSettings)))
 
     } catch (err) {
       res.status(500).json({ message: err.message })
@@ -911,8 +917,9 @@ app.get("/products/public", async (req, res) => {
       ]
     }).sort({ createdAt: -1 }).lean()
 
-    publicProductsCache = { data: products, expiresAt: now + 15000 }
-    res.json(products)
+    const sanitized = products.map(p => shapeProductForRole(p, "guest", null))
+    publicProductsCache = { data: sanitized, expiresAt: now + 15000 }
+    res.json(sanitized)
   } catch (err) {
     res.status(500).json({ message: err.message })
   }
@@ -1467,6 +1474,13 @@ app.post(
         return res.status(400).json({ message: "Title & Price required" })
       }
 
+      const parsedDrpValue = (drpValue !== undefined && drpValue !== "" && drpValue !== null)
+        ? Math.max(0, Number(drpValue))
+        : null
+      const normalizedDrpType = ["percent", "fixed"].includes(drpType)
+        ? drpType
+        : (parsedDrpValue !== null ? "fixed" : null)
+
       const newProduct = await Product.create({
         title: String(title).trim(),
         price: Number(price),
@@ -1475,8 +1489,8 @@ app.post(
         reviews: reviews !== undefined && reviews !== "" ? Number(reviews) : 85,
         discountBadge: discountBadge ? String(discountBadge).trim() : "",
         ppcReward: ppcReward !== undefined && ppcReward !== "" ? Number(ppcReward) : 1,
-        drpType: ["percent", "fixed"].includes(drpType) ? drpType : null,
-        drpValue: drpValue !== undefined && drpValue !== "" ? Number(drpValue) : null,
+        drpType: normalizedDrpType,
+        drpValue: parsedDrpValue,
         category: category ? String(category).trim() : "",
         description: description ? String(description).trim() : "",
         image: req.file ? req.file.filename : "",
@@ -1531,7 +1545,8 @@ app.post(
         console.error("❌ Assign error:", assignErr.message)
       }
 
-      res.json(newProduct)
+      const settings = await PPCSettings.getSettings()
+      res.json(shapeProductForRole(newProduct, "admin", settings))
 
     } catch (err) {
       console.error("❌ ADD PRODUCT ERROR:", err)
@@ -1580,11 +1595,18 @@ app.put(
       if (ppcReward !== undefined && ppcReward !== "") {
         product.ppcReward = Number(ppcReward)
       }
-      if (drpType !== undefined) {
-        product.drpType = ["percent", "fixed"].includes(drpType) ? drpType : null
-      }
+      const parsedUpdDrpVal = (drpValue !== undefined && drpValue !== "" && drpValue !== null)
+        ? Math.max(0, Number(drpValue))
+        : null
       if (drpValue !== undefined) {
-        product.drpValue = drpValue === "" || drpValue === null ? null : Math.max(0, Number(drpValue))
+        product.drpValue = parsedUpdDrpVal
+      }
+      if (drpType !== undefined) {
+        product.drpType = ["percent", "fixed"].includes(drpType)
+          ? drpType
+          : (parsedUpdDrpVal !== null ? "fixed" : null)
+      } else if (parsedUpdDrpVal !== null && !product.drpType) {
+        product.drpType = "fixed"
       }
       if (category !== undefined) {
         product.category = String(category).trim()
@@ -1604,10 +1626,11 @@ app.put(
 
       console.log("✅ PRODUCT UPDATED:", product.title, `(₹${product.price})`)
 
+      const settings = await PPCSettings.getSettings()
       return res.json({
         success: true,
         message: "Product updated successfully",
-        product
+        product: shapeProductForRole(product, "admin", settings)
       })
     } catch (err) {
       console.error("❌ Update product error:", err)
