@@ -16,10 +16,20 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 }
 })
 
+const CASH_WALLETS = ["royaltyWallet", "drpWallet", "vendorWallet"]
+const ALLOWED_WITHDRAW_WALLETS = [
+  "sellerWallet",
+  "sellerWalletAsSeller",
+  "userWalletAsSeller",
+  "royaltyWallet",
+  "drpWallet",
+  "vendorWallet",
+]
+
 /* =====================================================
    USER → CREATE WITHDRAWAL REQUEST
 ===================================================== */
-router.post("/request", auth, allowRoles("distributor", "seller"), async (req, res) => {
+router.post("/request", auth, allowRoles("distributor", "super_ds", "seller", "user"), async (req, res) => {
   try {
     
     const { walletType, amount, paymentMethod, paymentDetails, qrBase64 } = req.body
@@ -32,10 +42,16 @@ router.post("/request", auth, allowRoles("distributor", "seller"), async (req, r
     if (amount <= 0) {
       return res.status(400).json({ message: "Amount must be positive" })
     }
+
+    if (!ALLOWED_WITHDRAW_WALLETS.includes(walletType)) {
+      return res.status(400).json({ message: "Invalid wallet type for withdrawal" })
+    }
+
+    const isCashWallet = CASH_WALLETS.includes(walletType)
     
     // Check minimum withdrawal limit
     const settings = await PPCSettings.getSettings()
-    if (walletType === "royaltyWallet") {
+    if (isCashWallet) {
       if (amount < 1) {
         return res.status(400).json({ message: "Minimum withdrawal amount is ₹1" })
       }
@@ -53,38 +69,16 @@ router.post("/request", auth, allowRoles("distributor", "seller"), async (req, r
     if (!user) {
       return res.status(404).json({ message: "User not found" })
     }
-    
-    // Role-based wallet validation
-    if (user.role === "distributor") {
-      if (!["sellerWallet", "royaltyWallet"].includes(walletType)) {
-        return res.status(400).json({ 
-          message: "Distributor can only withdraw from sellerWallet or royaltyWallet" 
-        })
-      }
-      
-      // Check balance
-      const balance = user[walletType] || 0
-      if (amount > balance) {
-        return res.status(400).json({ 
-          message: `Insufficient balance. Available: ${walletType === "royaltyWallet" ? "₹" : ""}${balance}${walletType !== "royaltyWallet" ? " PPC" : ""}` 
-        })
-      }
+
+    if (walletType === "vendorWallet" && !user.isVendor && !(user.vendorWallet > 0)) {
+      return res.status(403).json({ message: "Vendor access required to withdraw from vendorWallet" })
     }
-    
-    if (user.role === "seller") {
-      if (!["sellerWalletAsSeller", "userWalletAsSeller"].includes(walletType)) {
-        return res.status(400).json({ 
-          message: "Invalid wallet type for seller" 
-        })
-      }
-      
-      // Check balance
-      const balance = user[walletType] || 0
-      if (amount > balance) {
-        return res.status(400).json({ 
-          message: `Insufficient balance. Available: ₹${balance}` 
-        })
-      }
+
+    const balance = Number(user[walletType] || 0)
+    if (balance <= 0 || amount > balance) {
+      return res.status(400).json({
+        message: `Insufficient balance. Available: ${isCashWallet ? "₹" : ""}${balance}${!isCashWallet ? " PPC" : ""}`
+      })
     }
     
     // Check for pending requests
@@ -103,17 +97,18 @@ router.post("/request", auth, allowRoles("distributor", "seller"), async (req, r
     let percentage = 50
     let rupeeValue = 0
 
-    if (walletType === "royaltyWallet") {
+    if (isCashWallet) {
       currentRate = 1
       percentage = 100
       rupeeValue = Number(amount)
     } else {
       try {
-        const commissions = await Commission.find({ toUser: user._id, status: "approved" })
-          .select("percentageShare ppcCount")
-        if (commissions.length > 0) {
-          const totalPPC    = commissions.reduce((s, c) => s + (c.ppcCount || 0), 0)
-          const weightedPct = commissions.reduce((s, c) => s + (c.percentageShare || 50) * (c.ppcCount || 0), 0)
+        const commissions = await Commission.find({ toUser: user._id, status: "approved", commissionType: { $ne: "drp" } })
+          .select("percentageShare ppcCount commissionType")
+        const ppcOnly = commissions.filter(c => (c.commissionType || "ppc") === "ppc")
+        if (ppcOnly.length > 0) {
+          const totalPPC    = ppcOnly.reduce((s, c) => s + (c.ppcCount || 0), 0)
+          const weightedPct = ppcOnly.reduce((s, c) => s + (c.percentageShare || 50) * (c.ppcCount || 0), 0)
           percentage = totalPPC > 0 ? Math.round(weightedPct / totalPPC) : 50
         }
       } catch (e) {
@@ -146,9 +141,11 @@ router.post("/request", auth, allowRoles("distributor", "seller"), async (req, r
     if (webhookUrl) {
       const originWallet = 
         walletType === "royaltyWallet" ? "Royalty Cash Wallet" :
-        walletType === "userWalletAsSeller" ? "User Wallet" :
-        walletType === "sellerWalletAsSeller" ? "Direct Seller Wallet" :
-        walletType === "sellerWallet" ? "Direct Seller Wallet" :
+        walletType === "drpWallet" ? "DRP Cash Wallet" :
+        walletType === "vendorWallet" ? "Vendor Cash Wallet" :
+        walletType === "userWalletAsSeller" ? "Direct PPC Wallet" :
+        walletType === "sellerWalletAsSeller" ? "Team PPC Wallet" :
+        walletType === "sellerWallet" ? "Distributor Seller Wallet" :
         walletType === "distSellerWallet" ? "Distributor's Direct Seller Wallet" :
         walletType === "distributorWallet" ? "Distributor Wallet" : walletType
 
@@ -208,7 +205,7 @@ router.post("/request", auth, allowRoles("distributor", "seller"), async (req, r
 /* =====================================================
    USER → MY WITHDRAWAL REQUESTS
 ===================================================== */
-router.get("/my-requests", auth, allowRoles("distributor", "seller"), async (req, res) => {
+router.get("/my-requests", auth, allowRoles("distributor", "super_ds", "seller", "user"), async (req, res) => {
   try {
     
     const requests = await WithdrawalRequest.find({
@@ -348,50 +345,61 @@ router.post("/admin/approve/:id", auth, allowRoles("admin"), async (req, res) =>
       })
     }
     
-    const request = await WithdrawalRequest.findById(req.params.id)
+    // Atomically claim pending request first so concurrent approve clicks cannot double-pay
+    const request = await WithdrawalRequest.findOneAndUpdate(
+      { _id: req.params.id, status: "pending" },
+      {
+        $set: {
+          status: "approved",
+          approvedBy: req.user.id,
+          approvedAt: new Date(),
+          adminNote: (note || "").trim(),
+          transactionId: finalUtr,
+          utrNumber: finalUtr,
+          paymentProof: (paymentProof || "").trim(),
+        }
+      },
+      { new: true }
+    )
+
     if (!request) {
-      return res.status(404).json({ message: "Request not found" })
-    }
-    
-    if (request.status !== "pending") {
+      const existing = await WithdrawalRequest.findById(req.params.id).select("status").lean()
+      if (!existing) return res.status(404).json({ message: "Request not found" })
       return res.status(400).json({ message: "Request already processed" })
     }
-    
-    // Get user
-    const user = await User.findById(request.userId)
-    if (!user) {
-      return res.status(404).json({ message: "User not found" })
-    }
-    
-    // Deduct from wallet
-    const walletBalance = user[request.walletType] || 0
-    
-    if (request.amount > walletBalance) {
-      return res.status(400).json({ 
-        message: "Insufficient balance in user wallet" 
-      })
-    }
-    
-    user[request.walletType] = walletBalance - request.amount
-    
+
+    const incPatch = { [request.walletType]: -request.amount }
     let rupeesPaid = 0
-    if (request.walletType === "royaltyWallet") {
+    if (CASH_WALLETS.includes(request.walletType)) {
       rupeesPaid = request.amount
-      user.totalRoyaltyWithdrawn = (user.totalRoyaltyWithdrawn || 0) + request.amount
+      if (request.walletType === "royaltyWallet") incPatch.totalRoyaltyWithdrawn = request.amount
+      else if (request.walletType === "drpWallet") incPatch.totalDRPWithdrawn = request.amount
+      else if (request.walletType === "vendorWallet") incPatch.totalVendorWithdrawn = request.amount
     } else {
       const lockedRate = request.ppcRateAtRequest || 0
       const lockedPercentage = request.percentageAtRequest || 50
       rupeesPaid = request.amount * lockedRate * (lockedPercentage / 100)
-      user.totalWithdrawn = (user.totalWithdrawn || 0) + request.amount
+      incPatch.totalWithdrawn = request.amount
     }
-    await user.save()
-    
-    // Approve request
-    request.approve(req.user.id, note || "", finalUtr, (paymentProof || "").trim())
-    await request.save()
+
+    // Atomic conditional deduction ensures wallet never goes negative under concurrent approvals
+    const user = await User.findOneAndUpdate(
+      { _id: request.userId, [request.walletType]: { $gte: request.amount } },
+      { $inc: incPatch },
+      { new: true }
+    )
+
+    if (!user) {
+      await WithdrawalRequest.findByIdAndUpdate(request._id, {
+        $set: { status: "pending", approvedBy: null, approvedAt: null, transactionId: "", utrNumber: "", paymentProof: "" }
+      })
+      return res.status(400).json({
+        message: "Insufficient balance in user wallet"
+      })
+    }
     
     console.log("✅ Withdrawal approved:", request._id)
-    console.log(`💰 Paid: ${request.walletType === "royaltyWallet" ? `₹${rupeesPaid}` : `${request.amount} PPC × ₹${request.ppcRateAtRequest} × ${request.percentageAtRequest}% = ₹${rupeesPaid.toFixed(2)}`} | UTR: ${finalUtr}`)
+    console.log(`💰 Paid: ${CASH_WALLETS.includes(request.walletType) ? `₹${rupeesPaid}` : `${request.amount} PPC × ₹${request.ppcRateAtRequest} × ${request.percentageAtRequest}% = ₹${rupeesPaid.toFixed(2)}`} | UTR: ${finalUtr}`)
 
     // 📊 Sync approval to Google Sheet
     try {
@@ -522,7 +530,15 @@ router.post("/sheet-sync", async (req, res) => {
       const walletBalance = user[request.walletType] || 0
       if (request.amount <= walletBalance) {
         user[request.walletType] = walletBalance - request.amount
-        user.totalWithdrawn = (user.totalWithdrawn || 0) + request.amount
+        if (request.walletType === "royaltyWallet") {
+          user.totalRoyaltyWithdrawn = (user.totalRoyaltyWithdrawn || 0) + request.amount
+        } else if (request.walletType === "drpWallet") {
+          user.totalDRPWithdrawn = (user.totalDRPWithdrawn || 0) + request.amount
+        } else if (request.walletType === "vendorWallet") {
+          user.totalVendorWithdrawn = (user.totalVendorWithdrawn || 0) + request.amount
+        } else {
+          user.totalWithdrawn = (user.totalWithdrawn || 0) + request.amount
+        }
         await user.save()
       }
       request.status = "approved"

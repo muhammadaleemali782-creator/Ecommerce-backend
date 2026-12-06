@@ -28,7 +28,7 @@ const WALLET_CONFIG = {
     defaultRewards: { level1: "🎁 ₹500 bonus credit", level2: "🎁 ₹1500 bonus credit", level3: "🎁 ₹3000 + free kit", level4: "🎁 ₹10000 + trip" },
   },
   sellerWalletAsSeller: {
-    role: "seller",
+    roles: ["super_ds", "seller"],
     ppcField: null, // Dynamic: (user.userWalletAsSeller || 0) + (user.sellerWalletAsSeller || 0)
     thresholdsKey: "sellerLevelUpThresholds",
     namesKey: "sellerLevelNames",
@@ -38,7 +38,7 @@ const WALLET_CONFIG = {
     defaultRewards: { level1: "🎁 ₹250 bonus credit", level2: "🎁 ₹750 bonus credit", level3: "🎁 ₹1500 + free kit", level4: "🎁 ₹5000 + trip" },
   },
   sellerUnified: {
-    role: "seller",
+    roles: ["super_ds", "seller"],
     ppcField: null,
     thresholdsKey: "sellerLevelUpThresholds",
     namesKey: "sellerLevelNames",
@@ -50,29 +50,33 @@ const WALLET_CONFIG = {
 }
 
 const getWalletsForRole = (role) =>
-  Object.keys(WALLET_CONFIG).filter((k) => WALLET_CONFIG[k].role === role)
+  Object.keys(WALLET_CONFIG).filter((k) => {
+    const cfg = WALLET_CONFIG[k]
+    return cfg.roles ? cfg.roles.includes(role) : cfg.role === role
+  })
 
 /* =====================================================
    GET /api/rewards/my
-   Logged-in user (seller/distributor) ke saare wallets ke
+   Logged-in user (seller/super_ds/distributor) ke saare wallets ke
    levels + unka claim status dikhao
 ===================================================== */
-router.get("/my", protect, allowRoles("seller", "distributor"), async (req, res) => {
+router.get("/my", protect, allowRoles("seller", "super_ds", "distributor"), async (req, res) => {
   try {
-    const user = await User.findById(req.user.id)
+    const [user, settings, existingClaims] = await Promise.all([
+      User.findById(req.user.id).select("role userWalletAsSeller sellerWalletAsSeller distributorWallet").lean(),
+      PPCSettings.getSettings(),
+      RewardClaim.find({ userId: req.user.id }).lean(),
+    ])
     if (!user) return res.status(404).json({ message: "User not found" })
 
-    const settings = await PPCSettings.getSettings()
     const walletKeys = getWalletsForRole(user.role)
-
-    const existingClaims = await RewardClaim.find({ userId: user._id })
 
     const wallets = walletKeys.map((walletType) => {
       const cfg = WALLET_CONFIG[walletType]
       const thresholds = settings[cfg.thresholdsKey] || cfg.defaultThresholds
       const names = settings[cfg.namesKey] || cfg.defaultNames
       const rewards = settings[cfg.rewardsKey] || cfg.defaultRewards
-      const currentPPC = user.role === "seller"
+      const currentPPC = ["seller", "super_ds"].includes(user.role)
         ? (user.userWalletAsSeller || 0) + (user.sellerWalletAsSeller || 0)
         : (user[cfg.ppcField] || 0)
 
@@ -120,14 +124,15 @@ router.get("/my", protect, allowRoles("seller", "distributor"), async (req, res)
    Body: { walletType, level }
    User apna complete hua reward claim kare — admin ko request jaati hai
 ===================================================== */
-router.post("/claim", protect, allowRoles("seller", "distributor"), async (req, res) => {
+router.post("/claim", protect, allowRoles("seller", "super_ds", "distributor"), async (req, res) => {
   try {
     const { walletType, level } = req.body
     const lvl = Number(level)
 
     const cfg = WALLET_CONFIG[walletType]
     if (!cfg) return res.status(400).json({ message: "Invalid wallet type" })
-    if (cfg.role !== req.user.role) {
+    const allowedRoles = cfg.roles || [cfg.role]
+    if (!allowedRoles.includes(req.user.role)) {
       return res.status(403).json({ message: "Ye wallet aapke role ke liye nahi hai" })
     }
     if (!lvl || lvl < 1) {
@@ -147,7 +152,7 @@ router.post("/claim", protect, allowRoles("seller", "distributor"), async (req, 
       return res.status(400).json({ message: `Level ${lvl} is not defined in settings` })
     }
 
-    const currentPPC = user.role === "seller"
+    const currentPPC = ["seller", "super_ds"].includes(user.role)
       ? (user.userWalletAsSeller || 0) + (user.sellerWalletAsSeller || 0)
       : (user[cfg.ppcField] || 0)
 
@@ -216,6 +221,7 @@ router.get("/admin/pending", protect, allowRoles("admin"), async (req, res) => {
     const claims = await RewardClaim.find({ status: "pending" })
       .populate("userId", "name email role")
       .sort({ requestedAt: 1 }) // oldest first
+      .lean()
     res.json(claims)
   } catch (err) {
     res.status(500).json({ message: err.message })
@@ -234,6 +240,7 @@ router.get("/admin/all", protect, allowRoles("admin"), async (req, res) => {
       .populate("paidBy", "name")
       .sort({ createdAt: -1 })
       .limit(500)
+      .lean()
     res.json(claims)
   } catch (err) {
     res.status(500).json({ message: err.message })
@@ -242,20 +249,20 @@ router.get("/admin/all", protect, allowRoles("admin"), async (req, res) => {
 
 /* =====================================================
    ADMIN — PUT /api/rewards/admin/pay/:id
-   Payment kar di gayi — reward ko "paid" mark karo
+   Payment kar di gayi — reward ko "paid" mark karo (atomic)
 ===================================================== */
 router.put("/admin/pay/:id", protect, allowRoles("admin"), async (req, res) => {
   try {
-    const claim = await RewardClaim.findById(req.params.id)
-    if (!claim) return res.status(404).json({ message: "Claim not found" })
-    if (claim.status !== "pending") {
-      return res.status(400).json({ message: `Already ${claim.status}` })
+    const claim = await RewardClaim.findOneAndUpdate(
+      { _id: req.params.id, status: "pending" },
+      { $set: { status: "paid", paidAt: new Date(), paidBy: req.user.id } },
+      { new: true }
+    )
+    if (!claim) {
+      const existing = await RewardClaim.findById(req.params.id).select("status").lean()
+      if (!existing) return res.status(404).json({ message: "Claim not found" })
+      return res.status(400).json({ message: `Already ${existing.status}` })
     }
-
-    claim.status = "paid"
-    claim.paidAt = new Date()
-    claim.paidBy = req.user.id
-    await claim.save()
 
     // 🔔 User ko batao
     try {
@@ -282,16 +289,16 @@ router.put("/admin/pay/:id", protect, allowRoles("admin"), async (req, res) => {
 router.put("/admin/reject/:id", protect, allowRoles("admin"), async (req, res) => {
   try {
     const { note = "" } = req.body
-    const claim = await RewardClaim.findById(req.params.id)
-    if (!claim) return res.status(404).json({ message: "Claim not found" })
-    if (claim.status !== "pending") {
-      return res.status(400).json({ message: `Already ${claim.status}` })
+    const claim = await RewardClaim.findOneAndUpdate(
+      { _id: req.params.id, status: "pending" },
+      { $set: { status: "rejected", rejectedAt: new Date(), adminNote: note.trim() } },
+      { new: true }
+    )
+    if (!claim) {
+      const existing = await RewardClaim.findById(req.params.id).select("status").lean()
+      if (!existing) return res.status(404).json({ message: "Claim not found" })
+      return res.status(400).json({ message: `Already ${existing.status}` })
     }
-
-    claim.status = "rejected"
-    claim.rejectedAt = new Date()
-    claim.adminNote = note.trim()
-    await claim.save()
 
     try {
       await notifyRewardRejected({

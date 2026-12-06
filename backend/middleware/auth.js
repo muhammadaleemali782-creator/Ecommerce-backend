@@ -100,7 +100,11 @@ export default async function protect(req, res, next) {
     req.user = {
       id: String(user._id),
       role: user.role,
-      email: user.email
+      email: user.email,
+      name: user.name,
+      isVendor: Boolean(user.isVendor),
+      canCreateUsers: user.canCreateUsers !== false,
+      canCreateDS: user.canCreateDS !== false
     }
 
     /* -------------------------------------------------

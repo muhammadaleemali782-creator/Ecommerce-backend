@@ -189,6 +189,46 @@ router.post("/update", auth, allowRoles("admin"), async (req, res) => {
       settings.markModified("distSellerLevelRewards")
     }
 
+    // ⭐ DRP Global Default Settings (for Direct Sellers / DS)
+    if (req.body.drpDefaultType !== undefined && ["percent", "fixed"].includes(req.body.drpDefaultType)) {
+      settings.drpDefaultType = req.body.drpDefaultType
+    }
+    if (req.body.drpDefaultValue !== undefined && req.body.drpDefaultValue !== "") {
+      settings.drpDefaultValue = Math.max(0, Number(req.body.drpDefaultValue) || 0)
+    }
+
+    // ⭐ Single-ID Rank Upgrade, Weekly Maintenance & Re-Upgrade Settings
+    if (req.body.rankRules && typeof req.body.rankRules === "object") {
+      if (!settings.rankRules) settings.rankRules = {}
+      const r = req.body.rankRules
+      const numFields = [
+        "dsUpgradeOrderPPC",
+        "superDsUpgradeOrderPPC",
+        "distributorUpgradeOrderPPC",
+        "weeklyMaintainSuperDSPPC",
+        "weeklyMaintainDistributorPPC",
+        "reUpgradeSuperDSPPC",
+        "reUpgradeDistributorPPC",
+      ]
+      for (const f of numFields) {
+        if (r[f] !== undefined && r[f] !== "") settings.rankRules[f] = Math.max(0, Number(r[f]) || 0)
+      }
+      if (r.weeklyMaintainEnabled !== undefined) {
+        settings.rankRules.weeklyMaintainEnabled = Boolean(r.weeklyMaintainEnabled)
+      }
+      settings.markModified("rankRules")
+    }
+
+    // ⭐ Admin Global Creation & Vendor Feature Toggles
+    if (req.body.creationControls && typeof req.body.creationControls === "object") {
+      if (!settings.creationControls) settings.creationControls = {}
+      const c = req.body.creationControls
+      if (c.allowAnyUserCreateUser !== undefined) settings.creationControls.allowAnyUserCreateUser = Boolean(c.allowAnyUserCreateUser)
+      if (c.allowAnyUserCreateDS !== undefined) settings.creationControls.allowAnyUserCreateDS = Boolean(c.allowAnyUserCreateDS)
+      if (c.vendorFeatureEnabled !== undefined) settings.creationControls.vendorFeatureEnabled = Boolean(c.vendorFeatureEnabled)
+      settings.markModified("creationControls")
+    }
+
     settings.markModified("levelUpThresholds")
     settings.markModified("levelNames")
     settings.markModified("levelRewards")
@@ -221,10 +261,10 @@ router.post("/update", auth, allowRoles("admin"), async (req, res) => {
 })
 
 /* ── GET /api/ppc-settings/ledger — Full statement history for logged-in user ── */
-router.get("/ledger", auth, allowRoles("distributor", "seller", "admin"), async (req, res) => {
+router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin"), async (req, res) => {
   try {
     const targetUserId = req.user.id
-    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller totalPPCEarned")
+    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet totalPPCEarned totalDRPEarned totalVendorEarned")
 
     const query = { toUser: targetUserId, status: { $ne: "rejected" } }
     
@@ -261,12 +301,18 @@ router.get("/ledger", auth, allowRoles("distributor", "seller", "admin"), async 
         sellerWallet: userDoc.sellerWallet || 0,
         userWalletAsSeller: userDoc.userWalletAsSeller || 0,
         sellerWalletAsSeller: userDoc.sellerWalletAsSeller || 0,
-        totalPPCEarned: userDoc.totalPPCEarned || 0
+        drpWallet: userDoc.drpWallet || 0,
+        vendorWallet: userDoc.vendorWallet || 0,
+        royaltyWallet: userDoc.royaltyWallet || 0,
+        totalPPCEarned: userDoc.totalPPCEarned || 0,
+        totalDRPEarned: userDoc.totalDRPEarned || 0,
+        totalVendorEarned: userDoc.totalVendorEarned || 0
       },
       totalCount: records.length,
       ledger: records.map(r => ({
         _id: r._id,
         date: r.createdAt,
+        commissionType: r.commissionType || "ppc",
         ppcCount: r.ppcCount || 0,
         ppcBaseRate: r.ppcBaseRate || 40,
         percentageShare: r.percentageShare || 50,
@@ -299,7 +345,7 @@ router.get("/ledger", auth, allowRoles("distributor", "seller", "admin"), async 
 router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
   try {
     const targetUserId = req.params.userId
-    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller totalPPCEarned")
+    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet totalPPCEarned totalDRPEarned totalVendorEarned")
     if (!userDoc) {
       return res.status(404).json({ success: false, message: "User not found" })
     }
@@ -337,12 +383,18 @@ router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
         sellerWallet: userDoc.sellerWallet || 0,
         userWalletAsSeller: userDoc.userWalletAsSeller || 0,
         sellerWalletAsSeller: userDoc.sellerWalletAsSeller || 0,
-        totalPPCEarned: userDoc.totalPPCEarned || 0
+        drpWallet: userDoc.drpWallet || 0,
+        vendorWallet: userDoc.vendorWallet || 0,
+        royaltyWallet: userDoc.royaltyWallet || 0,
+        totalPPCEarned: userDoc.totalPPCEarned || 0,
+        totalDRPEarned: userDoc.totalDRPEarned || 0,
+        totalVendorEarned: userDoc.totalVendorEarned || 0
       },
       totalCount: records.length,
       ledger: records.map(r => ({
         _id: r._id,
         date: r.createdAt,
+        commissionType: r.commissionType || "ppc",
         ppcCount: r.ppcCount || 0,
         ppcBaseRate: r.ppcBaseRate || 40,
         percentageShare: r.percentageShare || 50,
@@ -377,6 +429,17 @@ router.post("/run-salary-payout", auth, allowRoles("admin"), async (req, res) =>
     const { executeMonthlySalaryPayout } = await import("../services/salaryPayoutService.js")
     const result = await executeMonthlySalaryPayout({ triggeredBy: "admin_manual" })
     res.json(result)
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+// ⭐ Admin triggers weekly rank maintenance check manually
+router.post("/run-weekly-check", auth, allowRoles("admin"), async (req, res) => {
+  try {
+    const { checkAndRunWeeklyRankMaintenance } = await import("../services/rankService.js")
+    const result = await checkAndRunWeeklyRankMaintenance({ force: Boolean(req.body?.force) })
+    res.json({ success: true, ...result })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })
   }

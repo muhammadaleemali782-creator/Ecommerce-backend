@@ -25,13 +25,13 @@ const findDistributorId = async (userDoc) => {
   return findDistributorId(parent)
 }
 
-/* ── Helper: tree mein upar walk karo jab tak seller na mile ── */
+/* ── Helper: tree mein upar walk karo jab tak DS (seller) ya Super DS na mile ── */
 const findNearestSeller = async (userId, visited = new Set()) => {
   if (!userId || visited.has(String(userId))) return null
   visited.add(String(userId))
   const user = await User.findById(userId).select("_id role parentId isDeleted")
   if (!user || user.isDeleted) return null
-  if (user.role === "seller") return user
+  if (user.role === "seller" || user.role === "super_ds") return user
   if (user.role === "distributor" || user.role === "admin") return null // stop
   // user/other role → go up
   return findNearestSeller(user.parentId, visited)
@@ -43,12 +43,11 @@ const triggerFinalConfirm = async (order) => {
   try { await createPPCCommissionFromOrder(order) }
   catch(e) { console.error("PPC err:", e.message) }
 
-  // Seller sales update
+  // Seller sales update (atomic $inc prevents lost updates under concurrency)
   try {
-    const seller = await User.findById(order.sellerId?._id || order.sellerId)
-    if (seller) {
-      seller.sales = (seller.sales || 0) + (order.total || 0)
-      await seller.save()
+    const sellerId = order.sellerId?._id || order.sellerId
+    if (sellerId) {
+      await User.findByIdAndUpdate(sellerId, { $inc: { sales: order.total || 0 } })
     }
   } catch(e) { console.error("Sales err:", e.message) }
 }
@@ -100,10 +99,10 @@ router.post("/", protect, async (req, res) => {
         const behalfUserFull = await User.findById(behalfUser._id).select("parentId")
         const nearestSeller = await findNearestSeller(behalfUserFull?.parentId)
         sellerId = nearestSeller?._id || behalfUserFull?.parentId || behalfUser._id
-      } else if (behalfUser.role === "seller") {
-        // Distributor ne SELLER ki taraf se order lagaya
-        userId   = null          // koi user nahi — direct seller order hai
-        sellerId = behalfUser._id  // behalfUser khud seller hai
+      } else if (behalfUser.role === "seller" || behalfUser.role === "super_ds") {
+        // Distributor / Super DS ne SELLER ya Super DS ki taraf se order lagaya
+        userId   = null          // koi user nahi — direct seller/super_ds order hai
+        sellerId = behalfUser._id  // behalfUser khud seller/super_ds hai
       } else {
         // Fallback
         userId   = behalfUser._id
@@ -226,32 +225,32 @@ router.put("/admin-approve/:id", protect, allowRoles("admin"), async (req, res) 
   try {
     const { note = "", noteVisible = false } = req.body
 
-    const order = await Order.findById(req.params.id)
+    const existing = await Order.findById(req.params.id).select("status distributorApproved")
+    if (!existing) return res.status(404).json({ msg: "Order not found" })
+    if (existing.status === "confirmed") return res.status(400).json({ msg: "Already confirmed" })
+    if (existing.status === "rejected")  return res.status(400).json({ msg: "Rejected order approve nahi ho sakta" })
+
+    // ✅ ATOMIC FINAL CONFIRM — prevents duplicate PPC trigger under concurrent Admin clicks
+    const order = await Order.findOneAndUpdate(
+      { _id: req.params.id, status: { $nin: ["confirmed", "rejected"] } },
+      {
+        $set: {
+          status: "confirmed",
+          confirmedAt: new Date(),
+          adminApproved: true,
+          adminApprovedAt: new Date(),
+          adminNote: note.trim(),
+          adminNoteVisible: noteVisible,
+          approvedByAdmin: true,
+          adminBypassedDistributor: !existing.distributorApproved,
+        }
+      },
+      { new: true }
+    )
       .populate("sellerId", "name email role sales")
       .populate("distributorId", "name")
 
-    if (!order) return res.status(404).json({ msg: "Order not found" })
-    if (order.status === "confirmed") return res.status(400).json({ msg: "Already confirmed" })
-    if (order.status === "rejected")  return res.status(400).json({ msg: "Rejected order approve nahi ho sakta" })
-
-    // ✅ FINAL CONFIRM — PPC + Sales yahan trigger hongi
-    order.status          = "confirmed"
-    order.confirmedAt     = new Date()
-    order.adminApproved   = true
-    order.adminApprovedAt = new Date()
-    order.adminNote       = note.trim()
-    order.adminNoteVisible = noteVisible    // ⭐ seller ko dikhana hai ya nahi
-    order.approvedByAdmin = true
-
-    // Agar distributor ne pehle approve nahi kiya tha, to admin direct approve mark karo
-    if (!order.distributorApproved) {
-      order.adminBypassedDistributor = true
-      // order.distributorApproved false hi rahega taki pata chale ki distributor ne approve nahi kiya tha
-    } else {
-      order.adminBypassedDistributor = false
-    }
-
-    await order.save()
+    if (!order) return res.status(400).json({ msg: "Order already confirmed or rejected" })
 
     // ⭐⭐ YAHAN PPC + SALES TRIGGER HOTI HAIN ⭐⭐
     await triggerFinalConfirm(order)
@@ -309,22 +308,28 @@ router.put("/change-seller/:id", protect, allowRoles("admin"), async (req, res) 
       return res.status(400).json({ msg: "Order pehle se hi is seller ke paas hai." })
     }
 
-    // ── 1. IF ORDER WAS ALREADY CONFIRMED: REVERT OLD COMMISSIONS & SALES ──
+    // ── 1. IF ORDER WAS ALREADY CONFIRMED: REVERT OLD PPC/DRP COMMISSIONS & SALES (preserve Vendor payouts) ──
     if (order.status === "confirmed") {
-      const oldCommissions = await Commission.find({ orderId: order._id })
+      const oldCommissions = await Commission.find({ orderId: order._id, commissionType: { $ne: "vendor" } })
       for (const comm of oldCommissions) {
         if (comm.toUser) {
           const recipient = await User.findById(comm.toUser)
           if (recipient) {
-            const ppc = Number(comm.ppcCount || 0)
-            if (comm.walletType === "userWallet") {
-              recipient.userWalletAsSeller = Math.max(0, (recipient.userWalletAsSeller || 0) - ppc)
-            } else if (comm.walletType === "sellerWalletAsSeller") {
-              recipient.sellerWalletAsSeller = Math.max(0, (recipient.sellerWalletAsSeller || 0) - ppc)
-            } else if (comm.walletType === "sellerWallet") {
-              recipient.sellerWallet = Math.max(0, (recipient.sellerWallet || 0) - ppc)
+            if (comm.commissionType === "drp") {
+              const rupeeAmt = Number(comm.rupeeValue || comm.amount || 0)
+              recipient.drpWallet = Math.max(0, (recipient.drpWallet || 0) - rupeeAmt)
+              recipient.totalDRPEarned = Math.max(0, (recipient.totalDRPEarned || 0) - rupeeAmt)
+            } else {
+              const ppc = Number(comm.ppcCount || 0)
+              if (comm.walletType === "userWallet") {
+                recipient.userWalletAsSeller = Math.max(0, (recipient.userWalletAsSeller || 0) - ppc)
+              } else if (comm.walletType === "sellerWalletAsSeller") {
+                recipient.sellerWalletAsSeller = Math.max(0, (recipient.sellerWalletAsSeller || 0) - ppc)
+              } else if (comm.walletType === "sellerWallet") {
+                recipient.sellerWallet = Math.max(0, (recipient.sellerWallet || 0) - ppc)
+              }
+              recipient.totalPPCEarned = Math.max(0, (recipient.totalPPCEarned || 0) - ppc)
             }
-            recipient.totalPPCEarned = Math.max(0, (recipient.totalPPCEarned || 0) - ppc)
             await recipient.save()
           }
         }
@@ -339,22 +344,22 @@ router.put("/change-seller/:id", protect, allowRoles("admin"), async (req, res) 
         }
       }
 
-      // Delete old commissions so createPPCCommissionFromOrder can regenerate for new seller
-      await Commission.deleteMany({ orderId: order._id })
+      // Delete old PPC/DRP commissions so createPPCCommissionFromOrder can regenerate for new seller (preserve vendor payout records)
+      await Commission.deleteMany({ orderId: order._id, commissionType: { $ne: "vendor" } })
     }
 
     // ── 2. UPDATE ORDER SELLER AND HIERARCHY ──
     order.sellerId = newSeller._id
 
-    // If placedById was old seller or placedBy was seller role, update to new seller
-    if (!order.placedById || String(order.placedById) === String(oldSellerId) || order.placedByRole === "seller") {
+    // If placedById was old seller or placedBy was seller/super_ds role, update to new seller
+    if (!order.placedById || String(order.placedById) === String(oldSellerId) || ["seller", "super_ds"].includes(order.placedByRole)) {
       order.placedById   = newSeller._id
       order.placedByName = newSeller.name
       order.placedByRole = newSeller.role
     }
 
     // If onBehalfOfId was old seller, update to new seller
-    if (String(order.onBehalfOfId) === String(oldSellerId) || order.onBehalfOfRole === "seller") {
+    if (String(order.onBehalfOfId) === String(oldSellerId) || ["seller", "super_ds"].includes(order.onBehalfOfRole)) {
       order.onBehalfOfId   = newSeller._id
       order.onBehalfOfName = newSeller.name
       order.onBehalfOfRole = newSeller.role
@@ -466,7 +471,7 @@ router.get("/distributor", protect, allowRoles("distributor"), async (req, res) 
    GET /orders/mine — Seller/User orders
    ⭐ Note visibility filter — sirf visible notes dikhao
 ═══════════════════════════════════════════════ */
-router.get("/mine", protect, allowRoles("seller", "user"), async (req, res) => {
+router.get("/mine", protect, allowRoles("seller", "super_ds", "user"), async (req, res) => {
   try {
     const uid = new mongoose.Types.ObjectId(req.user.id)
     const rawOrders = await Order.find({
@@ -513,13 +518,14 @@ router.get("/admin", protect, allowRoles("admin"), async (req, res) => {
       .populate("distributorId", "name fullName email role phone")
       .sort({ createdAt: -1 })
       .limit(500)
+      .lean()
     res.json(orders)
   } catch (err) { res.status(500).json({ msg: err.message }) }
 })
 
 
-// ✅ GET /orders/team — Seller/Distributor ke downline ke orders
-router.get("/team", protect, allowRoles("seller", "distributor"), async (req, res) => {
+// ✅ GET /orders/team — Seller/Super DS/Distributor ke downline ke orders
+router.get("/team", protect, allowRoles("seller", "super_ds", "distributor"), async (req, res) => {
   try {
     const User = (await import("../models/User.js")).default
     const me = req.user.id

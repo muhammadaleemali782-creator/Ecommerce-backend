@@ -140,6 +140,87 @@ const ppcSettingsSchema = new mongoose.Schema(
       }
     },
 
+    // ✅ User Wallet Level Settings (separate from Direct Seller Wallet)
+    userWalletLevelUpThresholds: {
+      type: mongoose.Schema.Types.Mixed,
+      default: { level1: 50, level2: 200, level3: 500, level4: 2000 }
+    },
+    userWalletLevelNames: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {
+        level0: "User Earner",
+        level1: "Silver Earner",
+        level2: "Gold Earner",
+        level3: "Platinum Earner",
+        level4: "Diamond Earner"
+      }
+    },
+    userWalletLevelRewards: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {
+        level1: "🎁 ₹250 bonus credit",
+        level2: "🎁 ₹750 bonus credit",
+        level3: "🎁 ₹1500 + free kit",
+        level4: "🎁 ₹5000 + trip"
+      }
+    },
+
+    // ✅ Distributor's Own Direct Seller Wallet Level Settings
+    distSellerLevelUpThresholds: {
+      type: mongoose.Schema.Types.Mixed,
+      default: { level1: 50, level2: 200, level3: 500, level4: 2000 }
+    },
+    distSellerLevelNames: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {
+        level0: "Seller",
+        level1: "Silver Seller",
+        level2: "Gold Seller",
+        level3: "Platinum Seller",
+        level4: "Diamond Seller"
+      }
+    },
+    distSellerLevelRewards: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {
+        level1: "🎁 ₹250 bonus credit",
+        level2: "🎁 ₹750 bonus credit",
+        level3: "🎁 ₹1500 + free kit",
+        level4: "🎁 ₹5000 + trip"
+      }
+    },
+
+    // ⭐ DIRECT SELLER (DS) DRP GLOBAL DEFAULTS (product-level overrides take precedence)
+    drpDefaultType: {
+      type: String,
+      enum: ["percent", "fixed"],
+      default: "percent"
+    },
+    drpDefaultValue: {
+      type: Number,
+      default: 10,
+      min: 0
+    },
+
+    // ⭐ SINGLE-ID RANK UPGRADE, WEEKLY MAINTENANCE & RE-UPGRADE RULES
+    rankRules: {
+      dsUpgradeOrderPPC: { type: Number, default: 10, min: 0 },
+      superDsUpgradeOrderPPC: { type: Number, default: 100, min: 0 },
+      distributorUpgradeOrderPPC: { type: Number, default: 1000, min: 0 },
+      weeklyMaintainEnabled: { type: Boolean, default: true },
+      weeklyMaintainSuperDSPPC: { type: Number, default: 50, min: 0 },
+      weeklyMaintainDistributorPPC: { type: Number, default: 500, min: 0 },
+      reUpgradeSuperDSPPC: { type: Number, default: 150, min: 0 },
+      reUpgradeDistributorPPC: { type: Number, default: 1500, min: 0 }
+    },
+
+    // ⭐ ADMIN PERMISSION OVERRIDES (Account Creation & Vendor System)
+    creationControls: {
+      allowAnyUserCreateUser: { type: Boolean, default: true },
+      allowAnyUserCreateDS: { type: Boolean, default: true },
+      vendorFeatureEnabled: { type: Boolean, default: true }
+    },
+
     lastUpdatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

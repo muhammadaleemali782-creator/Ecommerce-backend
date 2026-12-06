@@ -12,7 +12,13 @@ const MAIL_DB_URI = process.env.MAIL_DB_URI || "mongodb+srv://luciferop36_db_use
 // Direct MongoDB Connection to Mail Server DB for Instant Zero-Delay Delivery
 let mailDbConn = null
 try {
-  mailDbConn = mongoose.createConnection(MAIL_DB_URI)
+  mailDbConn = mongoose.createConnection(MAIL_DB_URI, {
+    maxPoolSize: 10,
+    maxIdleTimeMS: 60000,
+    serverSelectionTimeoutMS: 5000,
+    socketTimeoutMS: 20000,
+  })
+  mailDbConn.on("error", (err) => console.warn("⚠️ Mail DB connection warning:", err.message))
   console.log("⚡ Connected direct pipeline to EDUCA Mail MongoDB!")
 } catch (e) {
   console.warn("Mail DB direct connection warning:", e.message)

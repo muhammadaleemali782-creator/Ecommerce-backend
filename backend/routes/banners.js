@@ -43,16 +43,29 @@ const detectMediaType = (file) => {
 const VALID_PLACEMENTS = ["hero", "slot1", "slot2", "slot3"]
 const normalizePlacement = (p) => (VALID_PLACEMENTS.includes(p) ? p : "hero")
 
+// 15s public banner cache so high-concurrency spikes don't saturate MongoDB Atlas
+const bannerCache = new Map()
+const BANNER_CACHE_TTL_MS = 15000
+const clearBannerCache = () => bannerCache.clear()
+
 /* =====================================================
    PUBLIC — Home page ke liye ACTIVE banners, order se sorted
    ?placement=hero | slot1 | slot2 | slot3 se filter kar sakte ho
 ===================================================== */
 router.get("/", async (req, res) => {
   try {
-    const filter = { isActive: true }
-    if (req.query.placement) filter.placement = normalizePlacement(req.query.placement)
+    const cacheKey = req.query.placement ? normalizePlacement(req.query.placement) : "all"
+    const now = Date.now()
+    const cached = bannerCache.get(cacheKey)
+    if (cached && cached.expiresAt > now) {
+      return res.json({ success: true, banners: cached.data })
+    }
 
-    const banners = await HomeBanner.find(filter).sort({ order: 1, createdAt: -1 })
+    const filter = { isActive: true }
+    if (req.query.placement) filter.placement = cacheKey
+
+    const banners = await HomeBanner.find(filter).sort({ order: 1, createdAt: -1 }).lean()
+    bannerCache.set(cacheKey, { data: banners, expiresAt: now + BANNER_CACHE_TTL_MS })
     res.json({ success: true, banners })
   } catch (err) {
     console.error("❌ GET /banners error:", err.message)
@@ -105,6 +118,7 @@ router.post("/", protect, allowRoles("admin"), uploadBannerFiles, async (req, re
       createdBy: req.user.id,
     })
 
+    clearBannerCache()
     res.json({ success: true, banner })
   } catch (err) {
     console.error("❌ POST /banners error:", err.message)
@@ -151,6 +165,7 @@ router.put("/:id", protect, allowRoles("admin"), uploadBannerFiles, async (req, 
     }
 
     await banner.save()
+    clearBannerCache()
     res.json({ success: true, banner })
   } catch (err) {
     console.error("❌ PUT /banners/:id error:", err.message)
@@ -165,6 +180,7 @@ router.delete("/:id", protect, allowRoles("admin"), async (req, res) => {
   try {
     const banner = await HomeBanner.findByIdAndDelete(req.params.id)
     if (!banner) return res.status(404).json({ success: false, message: "Banner nahi mila" })
+    clearBannerCache()
     res.json({ success: true, message: "Banner delete ho gaya" })
   } catch (err) {
     console.error("❌ DELETE /banners/:id error:", err.message)

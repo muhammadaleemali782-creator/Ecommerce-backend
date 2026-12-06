@@ -19,9 +19,16 @@ router.get("/status", protect, allowRoles("admin", "distributor"), async (req, r
     const distributors = await User.find({ role: "distributor", isDeleted: { $ne: true }, isBlocked: { $ne: true } })
       .select("name fullName email phone distributorWallet sellerWallet createdAt")
 
-    // Accurately sync total company PPC from actual company distributor commissions
+    // Accurately sync total company PPC from actual company distributor PPC commissions in current cycle
+    const cycleStart = pool.currentCycle?.startDate || new Date(0)
     const distComms = await Commission.aggregate([
-      { $match: { positionType: "distributor" } },
+      {
+        $match: {
+          positionType: "distributor",
+          commissionType: { $nin: ["drp", "vendor"] },
+          createdAt: { $gte: cycleStart }
+        }
+      },
       { $group: { _id: null, totalPPC: { $sum: "$ppcCount" } } }
     ])
     const totalPPC = distComms[0]?.totalPPC ?? (pool.currentCycle.totalCompanyPPC || 0)
@@ -86,19 +93,35 @@ router.get("/status", protect, allowRoles("admin", "distributor"), async (req, r
   }
 })
 
+let disbursingRoyalty = false
+
 /* ── Core Disbursement Logic (Shared by Admin Manual & Auto-Scheduler) ── */
 export const executeRoyaltyDisbursement = async ({ disbursedBy = null }) => {
+  if (disbursingRoyalty) {
+    throw new Error("Royalty disbursement already in progress, kripya wait karein.")
+  }
+  disbursingRoyalty = true
+  try {
   const pool = await RoyaltyPool.getPool()
   const settings = await PPCSettings.getSettings()
   const rate = settings.basePPCValue || 40
 
   const distributors = await User.find({ role: "distributor", isDeleted: { $ne: true }, isBlocked: { $ne: true } })
+    .select("_id name fullName")
+    .lean()
   if (!distributors.length) {
     throw new Error("No active distributors found to disburse royalty.")
   }
 
+  const cycleStart = pool.currentCycle?.startDate || new Date(0)
   const distComms = await Commission.aggregate([
-    { $match: { positionType: "distributor" } },
+    {
+      $match: {
+        positionType: "distributor",
+        commissionType: { $nin: ["drp", "vendor"] },
+        createdAt: { $gte: cycleStart }
+      }
+    },
     { $group: { _id: null, totalPPC: { $sum: "$ppcCount" } } }
   ])
   const totalPPC = distComms[0]?.totalPPC ?? (pool.currentCycle.totalCompanyPPC || 0)
@@ -119,10 +142,13 @@ export const executeRoyaltyDisbursement = async ({ disbursedBy = null }) => {
   const recipients = []
 
   for (const dist of distributors) {
-    // ⭐ DIRECT RUPEE WALLET CREDIT — NO PPC CONVERSION, ZERO PPC ADDED!
-    dist.royaltyWallet = (dist.royaltyWallet || 0) + shareRupees
-    dist.totalRoyaltyEarned = (dist.totalRoyaltyEarned || 0) + shareRupees
-    await dist.save()
+    // ⭐ DIRECT RUPEE WALLET CREDIT — ATOMIC $inc, ZERO PPC ADDED!
+    await User.findByIdAndUpdate(dist._id, {
+      $inc: {
+        royaltyWallet: shareRupees,
+        totalRoyaltyEarned: shareRupees
+      }
+    })
 
     recipients.push({
       distributorId: dist._id,
@@ -161,6 +187,9 @@ export const executeRoyaltyDisbursement = async ({ disbursedBy = null }) => {
   await pool.save()
 
   return { distRecord, poolRupees, distributorsCount: distributors.length }
+  } finally {
+    disbursingRoyalty = false
+  }
 }
 
 /* ── Check & Auto Disburse on Schedule (Monthly Payout Day) ── */
@@ -173,7 +202,7 @@ export const checkAndAutoDisburseRoyalty = async () => {
     const now = new Date()
     const payoutDay = settings.salaryPayoutDay || 1 // default 1st of month
 
-    if (now.getDate() !== payoutDay) return
+    if (now.getDate() < payoutDay) return
 
     const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
     if (pool.lastDistributedAt) {

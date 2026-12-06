@@ -6,23 +6,36 @@ import { getFirebaseAdmin } from "./firebaseAdmin.js"
    sendPush — FCM ke through phone pe asli push notification
    bhejo (app band ho tab bhi kaam karta hai)
 ───────────────────────────────────────────────────────── */
-async function sendPush(userId, title, body) {
+async function sendPush(userId, title, body, dataPayload = {}) {
   try {
     const fb = getFirebaseAdmin()
     if (!fb) return   // Firebase configure nahi hai — chup-chaap skip
 
-    const user = await User.findById(userId).select("fcmToken")
+    const user = await User.findById(userId).select("fcmToken").lean()
     if (!user?.fcmToken) return
+
+    const stringData = {}
+    for (const [k, v] of Object.entries(dataPayload || {})) {
+      if (v !== undefined && v !== null && v !== "") stringData[k] = String(v)
+    }
 
     await fb.messaging().send({
       token: user.fcmToken,
       notification: { title: title || "EDUCA Store", body },
+      data: stringData,
       android: {
         priority: "high",
         notification: { sound: "notification_bird", channelId: "educa_store_alerts" },
       },
     })
   } catch (err) {
+    // Free-tier hygiene: clear expired/uninstalled device tokens so FCM quota isn't wasted
+    if (
+      err?.code === "messaging/registration-token-not-registered" ||
+      err?.code === "messaging/invalid-registration-token"
+    ) {
+      await User.findByIdAndUpdate(userId, { $set: { fcmToken: "" } }).catch(() => {})
+    }
     console.error("❌ Push send error:", err.message)
   }
 }
@@ -50,7 +63,11 @@ export async function createNotif(userId, type, message, opts = {}) {
     })
 
     // 📱 Har notification ke saath asli phone push bhi bhejo
-    sendPush(userId, opts.senderName || "EDUCA Store", message)
+    sendPush(userId, opts.senderName || "EDUCA Store", message, {
+      type,
+      targetPage: opts.targetPage || "",
+      orderId: opts.orderId || "",
+    })
   } catch (err) {
     console.error("❌ Notification create error:", err.message)
   }

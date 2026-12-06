@@ -54,7 +54,7 @@ export async function executeMonthlySalaryPayout({ triggeredBy = "system_cron", 
 
     // Find all paid/approved reward claims
     const approvedClaims = await RewardClaim.find({ status: "paid" })
-      .populate("userId", "name fullName role isBlocked isDeleted sellerWallet sellerWalletAsSeller")
+      .populate("userId", "name fullName role isBlocked isDeleted royaltyWallet sellerWallet sellerWalletAsSeller")
       .lean()
 
     let creditedCount = 0
@@ -80,8 +80,8 @@ export async function executeMonthlySalaryPayout({ triggeredBy = "system_cron", 
         continue
       }
 
-      // Determine wallet to credit
-      const walletToCredit = user.role === "distributor" ? "sellerWallet" : "sellerWalletAsSeller"
+      // ⭐ Credit direct ₹ cash to royaltyWallet (never corrupt PPC counters)
+      const walletToCredit = "royaltyWallet"
 
       // 1. Create payout record
       await SalaryPayout.create({
@@ -97,9 +97,12 @@ export async function executeMonthlySalaryPayout({ triggeredBy = "system_cron", 
         creditedBy: triggeredBy
       })
 
-      // 2. Add to user's wallet
+      // 2. Add ₹ cash to user's royaltyWallet & lifetime royalty total
       await User.findByIdAndUpdate(user._id, {
-        $inc: { [walletToCredit]: salaryAmt }
+        $inc: {
+          royaltyWallet: salaryAmt,
+          totalRoyaltyEarned: salaryAmt
+        }
       })
 
       // 3. Send notification
@@ -107,11 +110,11 @@ export async function executeMonthlySalaryPayout({ triggeredBy = "system_cron", 
         await createNotif(
           user._id,
           "general",
-          `🎉 Aapki ${claim.levelName || `Level ${claim.level}`} ki is mahine (${month}) ki ₹${salaryAmt.toLocaleString("en-IN")} lifetime salary aapke wallet me add kar di gayi hai.`,
+          `🎉 Aapki ${claim.levelName || `Level ${claim.level}`} ki is mahine (${month}) ki ₹${salaryAmt.toLocaleString("en-IN")} lifetime salary aapke cash wallet me add kar di gayi hai.`,
           {
             senderName: "PPC System",
             senderRole: "system",
-            targetPage: user.role === "distributor" ? "ppc-statement" : "seller-dashboard"
+            targetPage: user.role === "distributor" ? "distributor-royalty" : "ppc-wallet"
           }
         )
       } catch (ne) {

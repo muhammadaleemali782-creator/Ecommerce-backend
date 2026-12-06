@@ -199,7 +199,7 @@ router.get("/my-users", auth, async (req, res) => {
     const users = await User.find({
       parentId: req.user.id,
       isDeleted: { $ne: true }
-    }).select("name fullName email role phone address createdAt")
+    }).select("name fullName email role phone address createdAt").lean()
 
     res.json({
       success: true,
@@ -222,17 +222,21 @@ SELLER / DISTRIBUTOR → WALLET + HISTORY
 */
 router.get("/wallet", auth, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id)
+    const [user, history] = await Promise.all([
+      User.findById(req.user.id)
+        .select("coinBalance walletBalance totalCommissionEarned totalCoinEarned")
+        .lean(),
+      Commission.find({ toUser: req.user.id })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean(),
+    ])
     if (!user) {
       return res.status(404).json({
         success: false,
         message: "User not found"
       })
     }
-
-    const history = await Commission.find({ toUser: req.user.id })
-      .sort({ createdAt: -1 })
-      .limit(50)
 
     res.json({
       success: true,
@@ -263,9 +267,9 @@ router.get(
   allowRoles("admin"),
   async (req, res) => {
     try {
-      const users = await User.find().select(
-        "name email role coinBalance walletBalance totalCommissionEarned totalCoinEarned"
-      )
+      const users = await User.find()
+        .select("name email role coinBalance walletBalance totalCommissionEarned totalCoinEarned")
+        .lean()
 
       res.json({
         success: true,
@@ -287,7 +291,12 @@ router.get(
 router.get("/me", auth, async (req, res) => {
   try {
     const user = await User.findById(req.user.id)
-      .select("name fullName email role phone address parentId coinBalance walletBalance createdAt")
+      .select(
+        "name fullName email role phone address parentId coinBalance walletBalance " +
+        "isVendor canCreateUsers canCreateDS drpWallet totalDRPEarned totalDRPWithdrawn " +
+        "vendorWallet totalVendorEarned totalVendorWithdrawn royaltyWallet totalRoyaltyEarned totalRoyaltyWithdrawn " +
+        "rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS createdAt"
+      )
       .populate("parentId", "name role")
       .lean()
 

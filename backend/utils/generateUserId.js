@@ -16,12 +16,46 @@
  *   DB001/DS002 creates user → DB001/DS002/US001
  */
 
+// ponytail: in-process mutex + short-lived reserved set prevents ID collisions under concurrent signups; replace with MongoDB Counter doc if scaling to multiple backend replicas
+const scopeLocks = new Map()
+const reservedIds = new Map() // id -> expiresAtMs
+
+const withScopeLock = async (key, fn) => {
+  const prev = scopeLocks.get(key) || Promise.resolve()
+  let release
+  const next = new Promise(r => { release = r })
+  scopeLocks.set(key, prev.then(() => next, () => next))
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (scopeLocks.get(key) === next) scopeLocks.delete(key)
+  }
+}
+
+const reserveNext = (prefix, usedNums, formatFn) => {
+  const now = Date.now()
+  for (const [k, exp] of reservedIds.entries()) {
+    if (exp <= now) reservedIds.delete(k)
+  }
+  let n = 1
+  while (true) {
+    const candidate = formatFn(n)
+    if (!usedNums.has(n) && !reservedIds.has(candidate)) {
+      reservedIds.set(candidate, now + 30000)
+      return candidate
+    }
+    n++
+  }
+}
+
 export const generateUserId = async (role, UserModel, parentName = null) => {
 
   /* ── Role prefix ── */
   let prefix = ""
   if (role === "distributor") prefix = "DB"
-  if (role === "seller")      prefix = "DS"
+  if (role === "seller" || role === "super_ds") prefix = "DS"
   if (role === "user")        prefix = "US"
   if (!prefix) throw new Error(`Unknown role: ${role}`)
 
@@ -30,101 +64,91 @@ export const generateUserId = async (role, UserModel, parentName = null) => {
      No parent prefix at all
   ========================================= */
   if (role === "distributor") {
-    // Find all existing DB*** names globally
-    const existing = await UserModel.find({
-      name: { $regex: /^DB\d+$/ }
-    }).select("name").lean()
+    return withScopeLock("DB:global", async () => {
+      const existing = await UserModel.find({
+        name: { $regex: /^DB\d+$/ }
+      }).select("name").lean()
 
-    const usedNums = new Set()
-    existing.forEach(u => {
-      const num = parseInt(u.name.replace("DB", ""), 10)
-      if (!isNaN(num)) usedNums.add(num)
+      const usedNums = new Set()
+      existing.forEach(u => {
+        const num = parseInt(u.name.replace("DB", ""), 10)
+        if (!isNaN(num)) usedNums.add(num)
+      })
+
+      return reserveNext("DB", usedNums, n => `DB${String(n).padStart(3, "0")}`)
     })
-
-    let next = 1
-    while (usedNums.has(next)) next++
-    return `DB${String(next).padStart(3, "0")}`
   }
 
   /* =========================================
-     SELLER — find nearest distributor prefix
-     Format: <distPrefix>/DS<perDistNum>
-     DS counter is PER distributor, not global
+     SELLER / SUPER DS — parent distributor prefix + DS counter
   ========================================= */
-  if (role === "seller") {
+  if (role === "seller" || role === "super_ds") {
     const distPrefix = getDistributorPrefix(parentName)
+    const lockKey = distPrefix ? `DS:${distPrefix}` : "DS:global"
 
-    if (distPrefix) {
-      // Find existing sellers ONLY under this specific distributor prefix
-      const existing = await UserModel.find({
-        name: { $regex: new RegExp(`^${distPrefix}/DS\\d+$`) }
-      }).select("name").lean()
+    return withScopeLock(lockKey, async () => {
+      if (distPrefix) {
+        const existing = await UserModel.find({
+          name: { $regex: new RegExp(`^${distPrefix}/DS\\d+$`) }
+        }).select("name").lean()
 
-      const usedNums = new Set()
-      existing.forEach(u => {
-        const match = u.name.match(/DS(\d+)$/)
-        if (match) usedNums.add(parseInt(match[1], 10))
-      })
+        const usedNums = new Set()
+        existing.forEach(u => {
+          const match = u.name.match(/DS(\d+)$/)
+          if (match) usedNums.add(parseInt(match[1], 10))
+        })
 
-      let next = 1
-      while (usedNums.has(next)) next++
-      return `${distPrefix}/DS${String(next).padStart(3, "0")}`
-    } else {
-      // No distributor prefix — fallback global DS counter
-      const existing = await UserModel.find({
-        name: { $regex: /^DS\d+$/ }
-      }).select("name").lean()
+        return reserveNext("DS", usedNums, n => `${distPrefix}/DS${String(n).padStart(3, "0")}`)
+      } else {
+        const existing = await UserModel.find({
+          name: { $regex: /^DS\d+$/ }
+        }).select("name").lean()
 
-      const usedNums = new Set()
-      existing.forEach(u => {
-        const match = u.name.match(/^DS(\d+)$/)
-        if (match) usedNums.add(parseInt(match[1], 10))
-      })
+        const usedNums = new Set()
+        existing.forEach(u => {
+          const match = u.name.match(/^DS(\d+)$/)
+          if (match) usedNums.add(parseInt(match[1], 10))
+        })
 
-      let next = 1
-      while (usedNums.has(next)) next++
-      return `DS${String(next).padStart(3, "0")}`
-    }
+        return reserveNext("DS", usedNums, n => `DS${String(n).padStart(3, "0")}`)
+      }
+    })
   }
 
   /* =========================================
-     USER — parent seller full name + US<perSellerNum>
-     US counter is PER seller, not global
+     USER — parent seller full name + US counter
   ========================================= */
   if (role === "user") {
     const sellerPrefix = getSellerPrefix(parentName)
+    const lockKey = sellerPrefix ? `US:${sellerPrefix}` : "US:global"
 
-    if (sellerPrefix) {
-      // Find existing users ONLY under this specific seller
-      const existing = await UserModel.find({
-        name: { $regex: new RegExp(`^${sellerPrefix.replace(/\//g, "\\/")}\/US\\d+$`) }
-      }).select("name").lean()
+    return withScopeLock(lockKey, async () => {
+      if (sellerPrefix) {
+        const existing = await UserModel.find({
+          name: { $regex: new RegExp(`^${sellerPrefix.replace(/\//g, "\\/")}\/US\\d+$`) }
+        }).select("name").lean()
 
-      const usedNums = new Set()
-      existing.forEach(u => {
-        const match = u.name.match(/US(\d+)$/)
-        if (match) usedNums.add(parseInt(match[1], 10))
-      })
+        const usedNums = new Set()
+        existing.forEach(u => {
+          const match = u.name.match(/US(\d+)$/)
+          if (match) usedNums.add(parseInt(match[1], 10))
+        })
 
-      let next = 1
-      while (usedNums.has(next)) next++
-      return `${sellerPrefix}/US${String(next).padStart(3, "0")}`
-    } else {
-      // Fallback global
-      const existing = await UserModel.find({
-        name: { $regex: /US\d+$/ }
-      }).select("name").lean()
+        return reserveNext("US", usedNums, n => `${sellerPrefix}/US${String(n).padStart(3, "0")}`)
+      } else {
+        const existing = await UserModel.find({
+          name: { $regex: /US\d+$/ }
+        }).select("name").lean()
 
-      const usedNums = new Set()
-      existing.forEach(u => {
-        const match = u.name.match(/US(\d+)$/)
-        if (match) usedNums.add(parseInt(match[1], 10))
-      })
+        const usedNums = new Set()
+        existing.forEach(u => {
+          const match = u.name.match(/US(\d+)$/)
+          if (match) usedNums.add(parseInt(match[1], 10))
+        })
 
-      let next = 1
-      while (usedNums.has(next)) next++
-      return `US${String(next).padStart(3, "0")}`
-    }
+        return reserveNext("US", usedNums, n => `US${String(n).padStart(3, "0")}`)
+      }
+    })
   }
 }
 

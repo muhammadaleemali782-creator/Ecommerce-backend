@@ -9,88 +9,122 @@ import CustomGroup from "../models/CustomGroup.js"
 const router = express.Router()
 
 /* ── GET /api/team/activity-radar — Team members activity tracking with inactivity days ── */
-router.get("/activity-radar", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.get("/activity-radar", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
-    const me = req.user.id
+    const me = String(req.user.id)
     const myRole = req.user.role
-
-    // Recursive downline fetch helper
-    const getAllChildren = async (parentId) => {
-      const children = await User.find({ parentId, isDeleted: { $ne: true } })
-        .select("_id name fullName role phone email address parentId sales teamSales category createdAt")
-      let list = [...children]
-      for (const child of children) {
-        const subs = await getAllChildren(child._id)
-        list.push(...subs)
-      }
-      return list
-    }
+    const userSelect = "_id name fullName role phone email address parentId sales teamSales category createdAt"
 
     let teamMembers = []
     if (myRole === "admin") {
-      teamMembers = await User.find({ isDeleted: { $ne: true }, role: { $in: ["distributor", "seller", "user"] } })
-        .select("_id name fullName role phone email address parentId sales teamSales category createdAt")
+      teamMembers = await User.find({
+        isDeleted: { $ne: true },
+        role: { $in: ["distributor", "super_ds", "seller", "user"] }
+      }).select(userSelect).lean()
     } else {
-      teamMembers = await getAllChildren(me)
+      // Single-query downline BFS instead of recursive N DB queries
+      const allActive = await User.find({ isDeleted: { $ne: true } }).select(userSelect).lean()
+      const byParent = new Map()
+      for (const u of allActive) {
+        const pid = u.parentId ? String(u.parentId) : null
+        if (!pid) continue
+        if (!byParent.has(pid)) byParent.set(pid, [])
+        byParent.get(pid).push(u)
+      }
+      const queue = [...(byParent.get(me) || [])]
+      const seen = new Set()
+      while (queue.length > 0) {
+        const node = queue.shift()
+        const idStr = String(node._id)
+        if (seen.has(idStr)) continue
+        seen.add(idStr)
+        teamMembers.push(node)
+        const kids = byParent.get(idStr)
+        if (kids?.length) queue.push(...kids)
+      }
     }
 
     const now = new Date()
+    const memberIds = teamMembers.map((m) => m._id)
+    const lastOrderByMember = new Map()
+    const notesByMember = new Map()
 
-    // Enrich each member with their last order date and notes
-    const enriched = await Promise.all(
-      teamMembers.map(async (member) => {
-        // Find member's most recent confirmed/placed order
-        const lastOrder = await Order.findOne({
-          $or: [{ sellerId: member._id }, { userId: member._id }, { placedById: member._id }]
-        }).sort({ createdAt: -1 }).select("createdAt total status")
-
-        let lastOrderDate = lastOrder ? lastOrder.createdAt : null
-        let daysInactive = null
-
-        if (lastOrderDate) {
-          const diffMs = now - new Date(lastOrderDate)
-          daysInactive = Math.floor(diffMs / (1000 * 60 * 60 * 24))
-        } else {
-          // If no orders yet, calculate days since joining
-          const joinDiffMs = now - new Date(member.createdAt)
-          daysInactive = Math.floor(joinDiffMs / (1000 * 60 * 60 * 24))
-        }
-
-        // Determine activity category
-        let activityStatus = "active" // < 7 days
-        if (!lastOrder) {
-          activityStatus = "new_onboarding"
-        } else if (daysInactive >= 30) {
-          activityStatus = "dormant" // 30+ days
-        } else if (daysInactive >= 7) {
-          activityStatus = "follow_up_needed" // 7-29 days
-        }
-
-        // Get latest follow-up note
-        const notes = await FollowUpNote.find({ memberId: member._id })
+    if (memberIds.length > 0) {
+      // Batch fetch orders + follow-up notes in 2 parallel queries instead of 2N queries
+      const [recentOrders, allNotes] = await Promise.all([
+        Order.find({
+          $or: [
+            { sellerId: { $in: memberIds } },
+            { userId: { $in: memberIds } },
+            { placedById: { $in: memberIds } },
+          ],
+        })
           .sort({ createdAt: -1 })
-          .limit(5)
+          .select("sellerId userId placedById createdAt total status")
+          .lean(),
+        FollowUpNote.find({ memberId: { $in: memberIds } })
+          .sort({ createdAt: -1 })
+          .lean(),
+      ])
 
-        return {
-          _id: member._id,
-          name: member.name,
-          fullName: member.fullName || member.name,
-          role: member.role,
-          category: member.category || "",
-          phone: member.phone || "",
-          email: member.email,
-          address: member.address || "",
-          sales: member.sales || 0,
-          joinedAt: member.createdAt,
-          lastOrderDate,
-          daysInactive,
-          activityStatus,
-          lastNote: notes[0] || null,
-          notesCount: notes.length,
-          recentNotes: notes
+      for (const ord of recentOrders) {
+        for (const field of [ord.sellerId, ord.userId, ord.placedById]) {
+          if (!field) continue
+          const k = String(field)
+          if (!lastOrderByMember.has(k)) {
+            lastOrderByMember.set(k, ord)
+          }
         }
-      })
-    )
+      }
+
+      for (const note of allNotes) {
+        const k = String(note.memberId)
+        const list = notesByMember.get(k) || []
+        if (list.length < 5) {
+          list.push(note)
+          notesByMember.set(k, list)
+        }
+      }
+    }
+
+    const enriched = teamMembers.map((member) => {
+      const mId = String(member._id)
+      const lastOrder = lastOrderByMember.get(mId) || null
+      const lastOrderDate = lastOrder ? lastOrder.createdAt : null
+
+      const refDate = lastOrderDate ? new Date(lastOrderDate) : new Date(member.createdAt)
+      const daysInactive = Math.floor((now - refDate) / (1000 * 60 * 60 * 24))
+
+      let activityStatus = "active" // < 7 days
+      if (!lastOrder) {
+        activityStatus = "new_onboarding"
+      } else if (daysInactive >= 30) {
+        activityStatus = "dormant" // 30+ days
+      } else if (daysInactive >= 7) {
+        activityStatus = "follow_up_needed" // 7-29 days
+      }
+
+      const notes = notesByMember.get(mId) || []
+
+      return {
+        _id: member._id,
+        name: member.name,
+        fullName: member.fullName || member.name,
+        role: member.role,
+        category: member.category || "",
+        phone: member.phone || "",
+        email: member.email,
+        address: member.address || "",
+        sales: member.sales || 0,
+        joinedAt: member.createdAt,
+        lastOrderDate,
+        daysInactive,
+        activityStatus,
+        lastNote: notes[0] || null,
+        notesCount: notes.length,
+        recentNotes: notes
+      }
+    })
 
     // Sort: follow_up_needed and dormant first for high priority action
     enriched.sort((a, b) => {
@@ -116,7 +150,7 @@ router.get("/activity-radar", protect, allowRoles("admin", "distributor", "selle
 })
 
 /* ── POST /api/team/follow-up-note — Save follow-up remarks/notes ── */
-router.post("/follow-up-note", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.post("/follow-up-note", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     const { memberId, note, contactMethod, status } = req.body
     if (!memberId || !note || !note.trim()) {
@@ -143,7 +177,7 @@ router.post("/follow-up-note", protect, allowRoles("admin", "distributor", "sell
 })
 
 /* ── GET /api/team/member-notes/:memberId — Get all follow-up notes for a member ── */
-router.get("/member-notes/:memberId", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.get("/member-notes/:memberId", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     const notes = await FollowUpNote.find({ memberId: req.params.memberId })
       .sort({ createdAt: -1 })
@@ -155,7 +189,7 @@ router.get("/member-notes/:memberId", protect, allowRoles("admin", "distributor"
 })
 
 /* ── PUT /api/team/member-category/:id — Update member category ── */
-router.put("/member-category/:id", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.put("/member-category/:id", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     const { category } = req.body
     const member = await User.findById(req.params.id)
@@ -177,7 +211,7 @@ router.put("/member-category/:id", protect, allowRoles("admin", "distributor", "
 })
 
 /* ── POST /api/team/broadcast-whatsapp-api — Direct background WhatsApp sender ── */
-router.post("/broadcast-whatsapp-api", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.post("/broadcast-whatsapp-api", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     const { recipients = [], messageTemplate = "followup", customText = "" } = req.body
 
@@ -312,7 +346,7 @@ router.post("/broadcast-whatsapp-api", protect, allowRoles("admin", "distributor
 })
 
 /* ── GET /api/team/custom-groups — Fetch user's custom groups ── */
-router.get("/custom-groups", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.get("/custom-groups", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     const groups = await CustomGroup.find({ ownerId: req.user.id }).sort({ updatedAt: -1 })
     res.json({ success: true, groups })
@@ -322,7 +356,7 @@ router.get("/custom-groups", protect, allowRoles("admin", "distributor", "seller
 })
 
 /* ── POST /api/team/custom-groups — Create or update custom group ── */
-router.post("/custom-groups", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.post("/custom-groups", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     const { id, name, memberIds } = req.body
     if (!name || !name.trim()) {
@@ -351,7 +385,7 @@ router.post("/custom-groups", protect, allowRoles("admin", "distributor", "selle
 })
 
 /* ── DELETE /api/team/custom-groups/:id — Delete a custom group ── */
-router.delete("/custom-groups/:id", protect, allowRoles("admin", "distributor", "seller"), async (req, res) => {
+router.delete("/custom-groups/:id", protect, allowRoles("admin", "distributor", "super_ds", "seller"), async (req, res) => {
   try {
     await CustomGroup.findOneAndDelete({ _id: req.params.id, ownerId: req.user.id })
     res.json({ success: true, message: "Group deleted" })

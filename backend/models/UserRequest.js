@@ -20,7 +20,7 @@ const requestSchema = new mongoose.Schema({
   /* ================= REQUEST TYPE ================= */
   type: {
     type: String,
-    enum: ["seller", "distributor", "user", "password-reset"],
+    enum: ["seller", "distributor", "user", "password-reset", "rank_upgrade", "vendor_access"],
     required: true
   },
 
@@ -140,6 +140,34 @@ const requestSchema = new mongoose.Schema({
   rejectedAt: {
     type: Date,
     default: null
+  },
+
+  /* ================= SINGLE-ID RANK UPGRADE / VENDOR FIELDS ================= */
+  targetRole: {
+    type: String,
+    enum: ["seller", "super_ds", "distributor", null],
+    default: null
+  },
+
+  qualifyingOrderId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Order",
+    default: null
+  },
+
+  qualifyingPPC: {
+    type: Number,
+    default: 0
+  },
+
+  isReUpgrade: {
+    type: Boolean,
+    default: false
+  },
+
+  adminNote: {
+    type: String,
+    default: ""
   },
 
   /* ================= SOURCE / REFERRAL ================= */

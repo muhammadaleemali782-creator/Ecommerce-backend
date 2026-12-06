@@ -30,12 +30,25 @@ const storage = multer.diskStorage({
 })
 const upload = multer({ storage })
 
+let servicesCache = null
+let servicesCacheExpiresAt = 0
+const clearServicesCache = () => {
+  servicesCache = null
+  servicesCacheExpiresAt = 0
+}
+
 /* =====================================================
    PUBLIC — sab logged-in users ko sirf ACTIVE services dikhengi
 ===================================================== */
 router.get("/", optionalAuth, async (req, res) => {
   try {
-    const services = await Service.find({ isActive: true }).sort({ order: 1, createdAt: -1 })
+    const now = Date.now()
+    if (servicesCache && servicesCacheExpiresAt > now) {
+      return res.json({ success: true, services: servicesCache })
+    }
+    const services = await Service.find({ isActive: true }).sort({ order: 1, createdAt: -1 }).lean()
+    servicesCache = services
+    servicesCacheExpiresAt = now + 15000
     res.json({ success: true, services })
   } catch (err) {
     console.error("❌ GET /services error:", err.message)
@@ -79,6 +92,7 @@ router.post("/", protect, allowRoles("admin"), upload.single("image"), async (re
       createdBy: req.user.id
     })
 
+    clearServicesCache()
     res.json({ success: true, service })
   } catch (err) {
     console.error("❌ POST /services error:", err.message)
@@ -107,6 +121,7 @@ router.put("/:id", protect, allowRoles("admin"), upload.single("image"), async (
     if (req.file) service.image = `/uploads/${req.file.filename}`
 
     await service.save()
+    clearServicesCache()
     res.json({ success: true, service })
   } catch (err) {
     console.error("❌ PUT /services/:id error:", err.message)
@@ -121,6 +136,7 @@ router.delete("/:id", protect, allowRoles("admin"), async (req, res) => {
   try {
     const service = await Service.findByIdAndDelete(req.params.id)
     if (!service) return res.status(404).json({ success: false, message: "Service nahi mili" })
+    clearServicesCache()
     res.json({ success: true, message: "Service delete ho gayi" })
   } catch (err) {
     console.error("❌ DELETE /services/:id error:", err.message)

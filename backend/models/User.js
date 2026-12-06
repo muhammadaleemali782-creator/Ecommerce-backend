@@ -98,7 +98,7 @@ const userSchema = new mongoose.Schema(
     /* ================= ROLE & HIERARCHY ================= */
     role: {
       type: String,
-      enum: ["admin", "distributor", "seller", "user"],
+      enum: ["admin", "distributor", "super_ds", "seller", "user"],
       default: "seller",
       index: true
     },
@@ -108,6 +108,55 @@ const userSchema = new mongoose.Schema(
       ref: "User",
       default: null,
       index: true
+    },
+
+    /* ================= PERMISSIONS & VENDOR ACCESS ================= */
+    isVendor: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+
+    canCreateUsers: {
+      type: Boolean,
+      default: true
+    },
+
+    canCreateDS: {
+      type: Boolean,
+      default: true
+    },
+
+    /* ================= SINGLE-ID RANK & WEEKLY MAINTENANCE ================= */
+    rankUpdatedAt: {
+      type: Date,
+      default: null
+    },
+
+    lastWeeklyCheckAt: {
+      type: Date,
+      default: null
+    },
+
+    downgradedFrom: {
+      type: String,
+      enum: ["distributor", "super_ds", null],
+      default: null
+    },
+
+    downgradedAt: {
+      type: Date,
+      default: null
+    },
+
+    wasDowngradedFromDistributor: {
+      type: Boolean,
+      default: false
+    },
+
+    wasDowngradedFromSuperDS: {
+      type: Boolean,
+      default: false
     },
 
     /* ================= SALES METRICS ================= */
@@ -244,6 +293,48 @@ const userSchema = new mongoose.Schema(
     },
 
     totalRoyaltyWithdrawn: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    /* =====================================================
+       ⭐ DRP CASH WALLET (Direct Seller Direct ₹ Commission)
+    ===================================================== */
+    drpWallet: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    totalDRPEarned: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    totalDRPWithdrawn: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    /* =====================================================
+       ⭐ VENDOR CASH WALLET (Base Product Payout ₹)
+    ===================================================== */
+    vendorWallet: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    totalVendorEarned: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    totalVendorWithdrawn: {
       type: Number,
       default: 0,
       min: 0

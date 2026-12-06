@@ -1,0 +1,364 @@
+import express from "express"
+import mongoose from "mongoose"
+import multer from "multer"
+import fs from "fs"
+import protect from "../middleware/auth.js"
+import allowRoles from "../middleware/allowRoles.js"
+import Product from "../models/Product.js"
+import User from "../models/User.js"
+import UserRequest from "../models/UserRequest.js"
+import PPCSettings from "../models/PPCSettings.js"
+import Commission from "../commission/commission.model.js"
+import { createNotif, notifyNewUserRequest } from "../utils/notifHelper.js"
+
+const router = express.Router()
+
+const uploadDir = "uploads"
+if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir)
+const storage = multer.diskStorage({
+  destination: uploadDir,
+  filename: (req, file, cb) => cb(null, Date.now() + "-" + file.originalname),
+})
+const upload = multer({ storage })
+
+const requireVendorOrAdmin = async (req, res, next) => {
+  if (req.user?.role === "admin" || req.user?.isVendor) return next()
+  return res.status(403).json({
+    success: false,
+    message: "Vendor panel access enabled nahi hai. Admin se approval lein.",
+  })
+}
+
+/* ── GET /api/vendor/status — Check vendor feature, access & pending request ── */
+router.get("/status", protect, async (req, res) => {
+  try {
+    const [user, settings, pendingRequest] = await Promise.all([
+      User.findById(req.user.id).select("name fullName role isVendor vendorWallet totalVendorEarned totalVendorWithdrawn").lean(),
+      PPCSettings.getSettings(),
+      UserRequest.findOne({ requestedBy: req.user.id, type: "vendor_access", status: "pending" })
+        .select("_id status createdAt")
+        .lean(),
+    ])
+    if (!user) return res.status(404).json({ success: false, message: "User not found" })
+
+    res.json({
+      success: true,
+      vendorFeatureEnabled: settings?.creationControls?.vendorFeatureEnabled !== false,
+      isVendor: Boolean(user.isVendor),
+      pendingRequest,
+      vendorWallet: user.vendorWallet || 0,
+      totalVendorEarned: user.totalVendorEarned || 0,
+      totalVendorWithdrawn: user.totalVendorWithdrawn || 0,
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+const inFlightVendorAccess = new Set()
+
+/* ── POST /api/vendor/request-access — User/Seller asks Admin for Vendor Panel access ── */
+router.post("/request-access", protect, async (req, res) => {
+  const uid = String(req.user.id)
+  if (inFlightVendorAccess.has(uid)) {
+    return res.status(409).json({ success: false, message: "Vendor access request already in progress" })
+  }
+  inFlightVendorAccess.add(uid)
+  try {
+    const settings = await PPCSettings.getSettings()
+    if (settings?.creationControls?.vendorFeatureEnabled === false) {
+      return res.status(403).json({ success: false, message: "Vendor portal abhi Admin ne temporarily disable kiya hua hai." })
+    }
+
+    const user = await User.findById(req.user.id)
+    if (!user || user.isDeleted) return res.status(404).json({ success: false, message: "User not found" })
+    if (user.isVendor) return res.status(400).json({ success: false, message: "Aapka Vendor Panel pehle se active hai." })
+
+    const existing = await UserRequest.findOne({
+      requestedBy: user._id,
+      type: "vendor_access",
+      status: "pending",
+    })
+    if (existing) {
+      return res.status(400).json({ success: false, message: "Aapki Vendor access request pehle se pending hai." })
+    }
+
+    const reqDoc = await UserRequest.create({
+      requestedBy: user._id,
+      requestedForId: user._id,
+      type: "vendor_access",
+      name: user.fullName || user.name,
+      email: user.email || "",
+      phone: user.phone || "",
+      adminNote: String(req.body?.note || "").trim(),
+      status: "pending",
+    })
+
+    try {
+      const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+      await notifyNewUserRequest({
+        request: reqDoc,
+        requesterName: user.name,
+        requesterRole: user.role,
+        requesterId: user._id,
+        adminIds: admins.map(a => a._id),
+      })
+    } catch (ne) { /* ignore notif errors */ }
+
+    res.status(201).json({
+      success: true,
+      request: reqDoc,
+      message: "Vendor access request Admin ko bhej di gayi hai!",
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  } finally {
+    inFlightVendorAccess.delete(uid)
+  }
+})
+
+/* ── GET /api/vendor/my-products — Vendor sees own submitted products & live markup price ── */
+router.get("/my-products", protect, requireVendorOrAdmin, async (req, res) => {
+  try {
+    const products = await Product.find({ vendorId: req.user.id }).sort({ createdAt: -1 }).lean()
+    res.json({ success: true, products })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* ── POST /api/vendor/products — Vendor submits product (pending_review, hidden from store) ── */
+router.post("/products", protect, requireVendorOrAdmin, upload.single("image"), async (req, res) => {
+  try {
+    const { title, vendorBasePrice, mrp, category, description } = req.body
+    const base = Number(vendorBasePrice)
+    if (!title || !String(title).trim() || !base || base <= 0) {
+      return res.status(400).json({ success: false, message: "Product title aur valid Vendor Base Price zaroori hain." })
+    }
+
+    const product = await Product.create({
+      title: String(title).trim(),
+      vendorBasePrice: base,
+      price: base, // Admin review ke time final selling price set/markup karega
+      mrp: Number(mrp) || 0,
+      category: category ? String(category).trim() : "",
+      description: description ? String(description).trim() : "",
+      image: req.file ? req.file.filename : "",
+      vendorId: req.user.id,
+      vendorStatus: "pending_review",
+      isActive: false,
+      ppcReward: 1,
+    })
+
+    try {
+      const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+      for (const a of admins) {
+        await createNotif(
+          a._id,
+          "general",
+          `🛍️ Vendor ${req.user.name || "Member"} ne naya product "${product.title}" (Base ₹${base}) review & markup ke liye submit kiya hai.`,
+          { senderName: req.user.name || "Vendor", senderRole: req.user.role, targetPage: "admin-products" }
+        )
+      }
+    } catch (ne) { /* ignore */ }
+
+    res.status(201).json({
+      success: true,
+      product,
+      message: "Product review ke liye bhej diya gaya hai! Admin approval & price update ke baad store par live hoga.",
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* ── PUT /api/vendor/products/:id — Vendor edits own product (resets to pending_review) ── */
+router.put("/products/:id", protect, requireVendorOrAdmin, upload.single("image"), async (req, res) => {
+  try {
+    const product = await Product.findOne({ _id: req.params.id, vendorId: req.user.id })
+    if (!product) return res.status(404).json({ success: false, message: "Product not found" })
+
+    const { title, vendorBasePrice, mrp, category, description } = req.body
+    if (title !== undefined && String(title).trim()) product.title = String(title).trim()
+    if (vendorBasePrice !== undefined && Number(vendorBasePrice) > 0) {
+      product.vendorBasePrice = Number(vendorBasePrice)
+      product.price = Math.max(Number(vendorBasePrice), Number(product.price || 0))
+    }
+    if (mrp !== undefined) product.mrp = Number(mrp) || 0
+    if (category !== undefined) product.category = String(category).trim()
+    if (description !== undefined) product.description = String(description).trim()
+    if (req.file) product.image = req.file.filename
+
+    // Re-require Admin approval whenever vendor modifies details/price
+    product.vendorStatus = "pending_review"
+    product.isActive = false
+    await product.save()
+
+    res.json({ success: true, product, message: "Updated! Ab dobara Admin review ke baad live hoga." })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* ── DELETE /api/vendor/products/:id — Vendor deletes/deactivates own product ── */
+router.delete("/products/:id", protect, requireVendorOrAdmin, async (req, res) => {
+  try {
+    const product = await Product.findOne({ _id: req.params.id, vendorId: req.user.id })
+    if (!product) return res.status(404).json({ success: false, message: "Product not found" })
+
+    if (product.vendorStatus === "pending_review" || product.vendorStatus === "rejected") {
+      await Product.deleteOne({ _id: product._id })
+    } else {
+      product.isActive = false
+      await product.save()
+    }
+    res.json({ success: true, message: "Vendor product removed" })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* ── GET /api/vendor/my-sales — Vendor payout history ── */
+router.get("/my-sales", protect, requireVendorOrAdmin, async (req, res) => {
+  try {
+    const records = await Commission.find({ toUser: req.user.id, commissionType: "vendor", status: { $ne: "rejected" } })
+      .populate("orderId", "items total status createdAt")
+      .sort({ createdAt: -1 })
+      .limit(150)
+      .lean()
+
+    res.json({ success: true, sales: records })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* ── GET /api/vendor/admin/products — Admin lists all vendor products ── */
+router.get("/admin/products", protect, allowRoles("admin"), async (req, res) => {
+  try {
+    const products = await Product.find({ vendorId: { $ne: null } })
+      .populate("vendorId", "name fullName role email phone")
+      .sort({ createdAt: -1 })
+      .lean()
+
+    // Put pending_review items first for Admin convenience
+    products.sort((a, b) => {
+      if (a.vendorStatus === "pending_review" && b.vendorStatus !== "pending_review") return -1
+      if (b.vendorStatus === "pending_review" && a.vendorStatus !== "pending_review") return 1
+      return new Date(b.createdAt) - new Date(a.createdAt)
+    })
+
+    res.json({ success: true, products })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* ── PUT /api/vendor/admin/review/:id — Admin reviews, increases selling price, sets PPC/DRP & publishes ── */
+router.put("/admin/review/:id", protect, allowRoles("admin"), async (req, res) => {
+  try {
+    const product = await Product.findById(req.params.id)
+    if (!product || !product.vendorId) {
+      return res.status(404).json({ success: false, message: "Vendor product not found" })
+    }
+
+    const {
+      action, // "approve" | "reject"
+      price,
+      mrp,
+      discountBadge,
+      ppcReward,
+      drpType,
+      drpValue,
+      category,
+      description,
+      vendorNote,
+      assignAllUsers,
+      userIds,
+    } = req.body
+
+    if (!["approve", "reject"].includes(action)) {
+      return res.status(400).json({ success: false, message: "Action must be 'approve' or 'reject'" })
+    }
+
+    product.reviewedBy = req.user.id
+    product.reviewedAt = new Date()
+    product.vendorNote = vendorNote !== undefined ? String(vendorNote).trim() : product.vendorNote
+
+    if (action === "reject") {
+      product.vendorStatus = "rejected"
+      product.isActive = false
+      await product.save()
+
+      try {
+        await createNotif(
+          product.vendorId,
+          "rejected",
+          `❌ Aapka vendor product "${product.title}" reject ho gaya hai.${product.vendorNote ? ` Reason: ${product.vendorNote}` : ""}`,
+          { senderName: "Admin", senderRole: "admin", targetPage: "vendor-panel" }
+        )
+      } catch (ne) { /* ignore */ }
+
+      return res.json({ success: true, product, message: "Vendor product rejected" })
+    }
+
+    // Approve & go live with optional Admin markup
+    const base = Number(product.vendorBasePrice || product.price || 0)
+    const finalPrice = price !== undefined && price !== "" ? Number(price) : base
+    if (finalPrice < base) {
+      return res.status(400).json({
+        success: false,
+        message: `Store price (₹${finalPrice}) vendor base price (₹${base}) se kam nahi ho sakta.`,
+      })
+    }
+
+    product.price = finalPrice
+    if (mrp !== undefined && mrp !== "") product.mrp = Number(mrp) || 0
+    if (discountBadge !== undefined) product.discountBadge = String(discountBadge).trim()
+    if (ppcReward !== undefined && ppcReward !== "") product.ppcReward = Math.max(0, Number(ppcReward))
+    if (drpType !== undefined) product.drpType = ["percent", "fixed"].includes(drpType) ? drpType : null
+    if (drpValue !== undefined) product.drpValue = drpValue === "" || drpValue === null ? null : Math.max(0, Number(drpValue))
+    if (category !== undefined) product.category = String(category).trim()
+    if (description !== undefined) product.description = String(description).trim()
+    product.vendorStatus = "approved"
+    product.isActive = true
+    await product.save()
+
+    // Assign approved vendor product to store users (default all if assignAllUsers requested)
+    try {
+      const assignAll = assignAllUsers === true || assignAllUsers === "true" || assignAllUsers === undefined
+      if (assignAll) {
+        await User.updateMany(
+          { role: { $in: ["seller", "super_ds", "distributor", "user"] } },
+          { $addToSet: { assignedProducts: product._id } }
+        )
+      } else {
+        const ids = typeof userIds === "string" ? JSON.parse(userIds) : (Array.isArray(userIds) ? userIds : [])
+        if (Array.isArray(ids) && ids.length > 0) {
+          await User.updateMany(
+            { _id: { $in: ids.map(id => new mongoose.Types.ObjectId(id)) } },
+            { $addToSet: { assignedProducts: product._id } }
+          )
+        }
+      }
+    } catch (ae) {
+      console.warn("Vendor product assign err:", ae.message)
+    }
+
+    try {
+      await createNotif(
+        product.vendorId,
+        "general",
+        `✅ Aapka product "${product.title}" approve hokar store par ₹${product.price} me live ho gaya hai! Har sale par aapko aapka base price ₹${base} milega.`,
+        { senderName: "Admin", senderRole: "admin", targetPage: "vendor-panel" }
+      )
+    } catch (ne) { /* ignore */ }
+
+    res.json({ success: true, product, message: "Vendor product approved & published to store!" })
+  } catch (err) {
+    console.error("Vendor review error:", err)
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+export default router

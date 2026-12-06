@@ -5,27 +5,49 @@ import dotenv from "dotenv"
 dotenv.config()
 
 import mongoose from "mongoose"
+import zlib from "node:zlib"
 import { getFirebaseAdmin } from "./utils/firebaseAdmin.js"
 import { checkAndRunScheduledPayout } from "./services/salaryPayoutService.js"
 import { checkAndAutoDisburseRoyalty } from "./routes/royalty.routes.js"
+import { checkAndRunWeeklyRankMaintenance, applyRankTransition } from "./services/rankService.js"
 
 // 💚 Server start hote hi ek baar check kar lo Firebase sahi se juda hai ya nahi
 // (asli push bhejne ke time bhi ye hi function call hota hai — yahan sirf status
 // pata karne ke liye pehle se call kar rahe hain)
 getFirebaseAdmin()
 
+// Prevent transient network drops (ECONNRESET / Atlas sleep) from crashing Node process
+process.on("unhandledRejection", (err) => {
+  console.warn("⚠️ Unhandled rejection caught safely:", err?.message || err)
+})
+process.on("uncaughtException", (err) => {
+  console.error("⚠️ Uncaught exception caught safely:", err?.stack || err)
+})
+mongoose.connection.on("error", (err) => {
+  console.warn("⚠️ MongoDB connection error (auto-recovering):", err.message)
+})
+
 mongoose
-  .connect(process.env.MONGO_URI, { autoIndex: true })
+  .connect(process.env.MONGO_URI, {
+    autoIndex: true,
+    maxPoolSize: 25,
+    minPoolSize: 2,
+    maxIdleTimeMS: 60000,
+    serverSelectionTimeoutMS: 8000,
+    socketTimeoutMS: 25000,
+  })
   .then(async () => {
     console.log("✅ MongoDB connected")
 
-    // 💼 Scheduled check for Monthly Lifetime Salary Payout & Royalty Pool Payout
+    // 💼 Scheduled check for Monthly Lifetime Salary Payout, Royalty Pool Payout & Weekly Rank Maintenance
     setTimeout(() => {
       checkAndRunScheduledPayout().catch(e => console.warn("[SalaryPayout]", e.message))
       checkAndAutoDisburseRoyalty().catch(e => console.warn("[RoyaltyAutoDisburse]", e.message))
+      checkAndRunWeeklyRankMaintenance().catch(e => console.warn("[RankMaintenance]", e.message))
       setInterval(() => {
         checkAndRunScheduledPayout().catch(e => console.warn("[SalaryPayout]", e.message))
         checkAndAutoDisburseRoyalty().catch(e => console.warn("[RoyaltyAutoDisburse]", e.message))
+        checkAndRunWeeklyRankMaintenance().catch(e => console.warn("[RankMaintenance]", e.message))
       }, 6 * 60 * 60 * 1000)
     }, 15000)
     /* ⭐ FIX: UserRequest collection ka MongoDB-level validator clear karo
@@ -75,6 +97,7 @@ import Order from "./models/Order.js"
 import Product from "./models/Product.js"
 import UserRequest from "./models/UserRequest.js"
 import Settings from "./models/Settings.js"
+import PPCSettings from "./models/PPCSettings.js"
 import Commission from "./commission/commission.model.js"
 import crypto from "crypto"
 import orderRoutes from "./routes/orders.js"
@@ -90,7 +113,25 @@ import { createPPCCommissionFromOrder, getMyPPCWallet } from "./commission/ppcCo
 
 // 🔔 NOTIFICATIONS
 import notificationRoutes from "./routes/notifications.js"
-import { notifyNewUserRequest, notifyRequestApproved, notifyRequestRejected } from "./utils/notifHelper.js"
+import { notifyNewUserRequest, notifyRequestApproved, notifyRequestRejected, createNotif } from "./utils/notifHelper.js"
+
+const getAllowedCreationRoles = (actorUser, settings, { includeSuperDSForAdmin = false } = {}) => {
+  if (!actorUser) return []
+  if (actorUser.role === "admin") {
+    return includeSuperDSForAdmin
+      ? ["distributor", "super_ds", "seller", "user"]
+      : ["distributor", "seller", "user"]
+  }
+  const controls = settings?.creationControls || {}
+  const allowUser = controls.allowAnyUserCreateUser !== false && actorUser.canCreateUsers !== false
+  const allowDS = controls.allowAnyUserCreateDS !== false && actorUser.canCreateDS !== false
+
+  const allowed = []
+  if (actorUser.role === "distributor") allowed.push("distributor")
+  if (allowDS) allowed.push("seller")
+  if (allowUser) allowed.push("user")
+  return allowed
+}
 import { validateIdNumber, validateIndianPhone } from "./utils/idValidation.js"
 
 // 🧩 SERVICES (blog-jaise link cards)
@@ -118,6 +159,28 @@ app.use(cors({
 }))
 app.use(express.json({ limit: "50mb" }))
 app.use(express.urlencoded({ limit: "50mb", extended: true }))
+// Zero-dependency stdlib gzip compression for JSON responses >= 1KB (faster mobile/4G API transfers)
+app.use((req, res, next) => {
+  if (!(req.headers["accept-encoding"] || "").includes("gzip")) return next()
+  const origJson = res.json.bind(res)
+  res.json = (body) => {
+    try {
+      const jsonStr = JSON.stringify(body)
+      if (!jsonStr || jsonStr.length < 1024 || res.headersSent) return origJson(body)
+      zlib.gzip(Buffer.from(jsonStr), (err, gz) => {
+        if (err || res.headersSent) return origJson(body)
+        res.setHeader("Content-Type", "application/json; charset=utf-8")
+        res.setHeader("Content-Encoding", "gzip")
+        res.setHeader("Vary", "Accept-Encoding")
+        res.end(gz)
+      })
+      return res
+    } catch {
+      return origJson(body)
+    }
+  }
+  next()
+})
 app.use("/uploads", express.static("uploads"))
 
 // 💚 HEALTH CHECK — Render free-tier cold-start ping ke liye
@@ -146,12 +209,16 @@ app.use("/orders", orderRoutes)
 // ⭐ NEW PPC SYSTEM ROUTES
 import royaltyRoutes from "./routes/royalty.routes.js"
 import teamActivityRoutes from "./routes/teamActivity.routes.js"
+import rankRoutes from "./routes/rank.routes.js"
+import vendorRoutes from "./routes/vendor.routes.js"
 
 app.use("/api/withdrawal", withdrawalRoutes)
 app.use("/api/rewards", rewardClaimRoutes)
 app.use("/api/ppc-settings", ppcSettingsRoutes)
 app.use("/api/royalty", royaltyRoutes)
 app.use("/api/team", teamActivityRoutes)
+app.use("/api/rank", rankRoutes)
+app.use("/api/vendor", vendorRoutes)
 app.get("/api/ppc/wallet/me", protect, getMyPPCWallet)
 
 // 🔔 NOTIFICATION ROUTES
@@ -458,7 +525,13 @@ app.post("/login", async (req, res) => {
         phone: user.phone || "",
         address: user.address || "",
         email: user.email,
-        role: user.role
+        role: user.role,
+        isVendor: Boolean(user.isVendor),
+        canCreateUsers: user.canCreateUsers !== false,
+        canCreateDS: user.canCreateDS !== false,
+        drpWallet: user.drpWallet || 0,
+        vendorWallet: user.vendorWallet || 0,
+        royaltyWallet: user.royaltyWallet || 0
       }
     })
 
@@ -682,7 +755,13 @@ app.post("/api/auth/educa-sso", async (req, res) => {
           phone: user.phone || "",
           address: user.address || "",
           email: user.email,
-          role: user.role
+          role: user.role,
+          isVendor: Boolean(user.isVendor),
+          canCreateUsers: user.canCreateUsers !== false,
+          canCreateDS: user.canCreateDS !== false,
+          drpWallet: user.drpWallet || 0,
+          vendorWallet: user.vendorWallet || 0,
+          royaltyWallet: user.royaltyWallet || 0
         }
       })
     }
@@ -728,6 +807,11 @@ app.get(
     try {
       let query = {}
 
+      const liveStoreFilter = {
+        isActive: { $ne: false },
+        vendorStatus: { $nin: ["pending_review", "rejected"] }
+      }
+
       /* ================= ADMIN ================= */
       if (req.user.role === "admin") {
         query = {}
@@ -737,13 +821,14 @@ app.get(
   if (req.user.role === "distributor") {
     const distributor = await User.findById(req.user.id)
 
-    // ⭐ Agar koi specific products assign nahi kiye to SAARE products dikhao
+    // ⭐ Agar koi specific products assign nahi kiye to SAARE approved live products dikhao
     if (!distributor || !distributor.assignedProducts?.length) {
-      const allProducts = await Product.find({}).sort({ createdAt: -1 })
+      const allProducts = await Product.find(liveStoreFilter).sort({ createdAt: -1 })
       return res.json(allProducts)
     }
 
     query = {
+      ...liveStoreFilter,
       _id: {
         $in: distributor.assignedProducts.map(
           id => new mongoose.Types.ObjectId(id)
@@ -752,8 +837,8 @@ app.get(
     }
   }
 
-      /* ================= SELLER ================= */
-if (req.user.role === "seller") {
+      /* ================= SELLER & SUPER DS ================= */
+if (req.user.role === "seller" || req.user.role === "super_ds") {
   const seller = await User.findById(req.user.id)
 
   if (!seller || !seller.assignedProducts?.length) {
@@ -761,6 +846,7 @@ if (req.user.role === "seller") {
   }
 
   query = {
+    ...liveStoreFilter,
     _id: {
       $in: seller.assignedProducts.map(
         id => new mongoose.Types.ObjectId(id)
@@ -778,6 +864,7 @@ if (req.user.role === "user") {
   }
 
   query = {
+    ...liveStoreFilter,
     _id: {
       $in: userDoc.assignedProducts.map(
         id => new mongoose.Types.ObjectId(id)
@@ -802,18 +889,29 @@ if (req.user.role === "user") {
 
 
 
+// ponytail: in-process 15s TTL cache absorbs 10k concurrent storefront visits; swap for Redis on multi-instance cluster
+let publicProductsCache = { data: null, expiresAt: 0 }
+
 /* =====================================================
    PUBLIC PRODUCTS (NO LOGIN)
 ===================================================== */
 app.get("/products/public", async (req, res) => {
   try {
+    const now = Date.now()
+    if (publicProductsCache.data && now < publicProductsCache.expiresAt) {
+      return res.json(publicProductsCache.data)
+    }
+
     const products = await Product.find({
+      isActive: { $ne: false },
+      vendorStatus: { $nin: ["pending_review", "rejected"] },
       $or: [
         { distributorId: null },
         { distributorId: { $exists: false } }
       ]
-    }).sort({ createdAt: -1 })
+    }).sort({ createdAt: -1 }).lean()
 
+    publicProductsCache = { data: products, expiresAt: now + 15000 }
     res.json(products)
   } catch (err) {
     res.status(500).json({ message: err.message })
@@ -860,48 +958,16 @@ app.post("/requests/create", protect, async (req, res) => {
       return res.status(409).json({ message: `Is ${idType.toUpperCase()} number se ${type} ke liye request pehle se pending hai` })
     }
 
-    /* ── Role-based type validation ── */
-    if (req.user.role === "distributor") {
-      // requestedFor ki role ke hisaab se type check karo
-      if (requestedForId) {
-        const forUser = await User.findById(requestedForId).select("role")
-        const forRole = forUser?.role
-        if (forRole === "distributor" && !["distributor","seller"].includes(type)) {
-          return res.status(403).json({ message: "Distributor ke liye sirf Distributor ya Seller bana sakte hain" })
-        }
-        if (forRole === "seller" && !["seller","user"].includes(type)) {
-          return res.status(403).json({ message: "Seller ke liye sirf Seller ya User bana sakte hain" })
-        }
-        if (forRole === "user" && type !== "user") {
-          return res.status(403).json({ message: "User ke liye sirf User bana sakte hain" })
-        }
-      } else {
-        // Apne liye — sirf distributor ya seller
-        if (!["distributor","seller"].includes(type)) {
-          return res.status(403).json({ message: "Distributor apne liye sirf Distributor ya Seller bana sakta hai — User nahi" })
-        }
-      }
-    }
-    if (req.user.role === "seller") {
-      if (!requestedForId) {
-        if (!["seller","user"].includes(type)) {
-          return res.status(403).json({ message: "Seller sirf Seller ya User bana sakta hai" })
-        }
-      } else {
-        const forUser = await User.findById(requestedForId).select("role")
-        const forRole = forUser?.role
-        if (forRole === "user" && type !== "user") {
-          return res.status(403).json({ message: "User ke liye sirf User bana sakte hain" })
-        }
-        if (!["seller","user"].includes(type)) {
-          return res.status(403).json({ message: "Seller sirf Seller ya User bana sakta hai" })
-        }
-      }
-    }
-    if (req.user.role === "user") {
-      if (type !== "user") {
-        return res.status(403).json({ message: "User sirf User bana sakta hai" })
-      }
+    /* ── Flexible Role Creation Check (Admin configurable globally & per-user) ── */
+    const [requesterDoc, ppcSettings] = await Promise.all([
+      User.findById(req.user.id).select("role canCreateUsers canCreateDS isBlocked isDeleted"),
+      PPCSettings.getSettings(),
+    ])
+    const allowedTypes = getAllowedCreationRoles(requesterDoc, ppcSettings)
+    if (!allowedTypes.includes(type)) {
+      return res.status(403).json({
+        message: `Admin settings ke hisaab se aap "${type === "seller" ? "DS (Seller)" : type}" account request nahi kar sakte.`,
+      })
     }
 
     const request = await UserRequest.create({
@@ -965,16 +1031,14 @@ app.get("/requests/referral-info", async (req, res) => {
       name: { $regex: new RegExp(`^${cleanRef}$`, "i") },
       isDeleted: { $ne: true },
       isBlocked: { $ne: true }
-    }).select("name fullName role")
+    }).select("name fullName role canCreateUsers canCreateDS")
 
     if (!referrer) {
       return res.status(404).json({ valid: false, message: "Referral link invalid hai ya user active nahi hai" })
     }
 
-    let allowedRoles = ["user"]
-    if (referrer.role === "admin") allowedRoles = ["distributor", "seller", "user"]
-    else if (referrer.role === "distributor") allowedRoles = ["distributor", "seller"]
-    else if (referrer.role === "seller") allowedRoles = ["seller", "user"]
+    const ppcSettings = await PPCSettings.getSettings()
+    const allowedRoles = getAllowedCreationRoles(referrer, ppcSettings)
 
     res.json({
       valid: true,
@@ -1013,15 +1077,11 @@ app.post("/requests/public-create", async (req, res) => {
       return res.status(404).json({ message: "Referral code invalid hai ya referrer active nahi hai" })
     }
 
-    // Role check
-    let isAllowed = false
-    if (referrer.role === "admin") isAllowed = ["distributor", "seller", "user"].includes(type)
-    else if (referrer.role === "distributor") isAllowed = ["distributor", "seller"].includes(type)
-    else if (referrer.role === "seller") isAllowed = ["seller", "user"].includes(type)
-    else if (referrer.role === "user") isAllowed = type === "user"
-
-    if (!isAllowed) {
-      return res.status(403).json({ message: `Is referral link se ${type} banana allowed nahi hai` })
+    // Role & Admin-control check
+    const ppcSettings = await PPCSettings.getSettings()
+    const allowedRoles = getAllowedCreationRoles(referrer, ppcSettings)
+    if (!allowedRoles.includes(type)) {
+      return res.status(403).json({ message: `Is referral link se ${type} banana Admin dwara disabled hai` })
     }
 
     const cleanEmail = email.trim().toLowerCase()
@@ -1232,6 +1292,7 @@ app.get("/requests/all", protect, allowRoles("admin"), async (req, res) => {
     })
       .populate("requestedBy", "name email role")
       .populate("requestedForId", "name role")
+      .populate("qualifyingOrderId", "total items createdAt")
 
     res.json(requests)
 
@@ -1336,6 +1397,7 @@ app.get("/requests/pending", protect, allowRoles("admin"), async (req, res) => {
     })
       .populate("requestedBy", "name email role")
       .populate("requestedForId", "name role")
+      .populate("qualifyingOrderId", "total items createdAt")
 
     res.json(requests)
 
@@ -1399,7 +1461,7 @@ app.post(
       console.log("🔥 ADD PRODUCT BODY:", req.body)
       console.log("🔥 FILE:", req.file)
 
-      const { title, price, ppcReward, assignAllUsers, userIds, category, description, mrp, rating, reviews, discountBadge } = req.body
+      const { title, price, ppcReward, drpType, drpValue, assignAllUsers, userIds, category, description, mrp, rating, reviews, discountBadge } = req.body
 
       if (!title || !price) {
         return res.status(400).json({ message: "Title & Price required" })
@@ -1412,17 +1474,20 @@ app.post(
         rating: rating !== undefined && rating !== "" ? Number(rating) : 4.9,
         reviews: reviews !== undefined && reviews !== "" ? Number(reviews) : 85,
         discountBadge: discountBadge ? String(discountBadge).trim() : "",
-        ppcReward: Number(ppcReward) || 1,  // ⭐ NEW - Default 1 PPC
+        ppcReward: ppcReward !== undefined && ppcReward !== "" ? Number(ppcReward) : 1,
+        drpType: ["percent", "fixed"].includes(drpType) ? drpType : null,
+        drpValue: drpValue !== undefined && drpValue !== "" ? Number(drpValue) : null,
         category: category ? String(category).trim() : "",
-        description: description ? String(description).trim() : "",  // ⭐ NEW - description ab save hoga
+        description: description ? String(description).trim() : "",
         image: req.file ? req.file.filename : "",
         distributorId: null
       })
 
-      console.log("✅ PRODUCT SAVED:", newProduct.title, `(${newProduct.ppcReward} PPC)`)  // ⭐ Show PPC
+      console.log("✅ PRODUCT SAVED:", newProduct.title, `(${newProduct.ppcReward} PPC)`)
+      publicProductsCache.expiresAt = 0
 
       /* =====================================================
-         ⭐ AUTO ASSIGN PRODUCT TO USERS (UNCHANGED)
+         ⭐ AUTO ASSIGN PRODUCT TO USERS
       ===================================================== */
 
       try {
@@ -1437,7 +1502,7 @@ app.post(
           console.log("🔥 Assigning product to ALL users")
 
           await User.updateMany(
-            { role: { $in: ["seller", "distributor", "user"] } },
+            { role: { $in: ["seller", "super_ds", "distributor", "user"] } },
             { $addToSet: { assignedProducts: newProduct._id } }
           )
         }
@@ -1487,7 +1552,7 @@ app.put(
   async (req, res) => {
     try {
       const productId = req.params.id
-      const { title, price, ppcReward, category, description, imageUrl, mrp, rating, reviews, discountBadge } = req.body
+      const { title, price, ppcReward, drpType, drpValue, category, description, imageUrl, mrp, rating, reviews, discountBadge } = req.body
 
       const product = await Product.findById(productId)
       if (!product) {
@@ -1515,6 +1580,12 @@ app.put(
       if (ppcReward !== undefined && ppcReward !== "") {
         product.ppcReward = Number(ppcReward)
       }
+      if (drpType !== undefined) {
+        product.drpType = ["percent", "fixed"].includes(drpType) ? drpType : null
+      }
+      if (drpValue !== undefined) {
+        product.drpValue = drpValue === "" || drpValue === null ? null : Math.max(0, Number(drpValue))
+      }
       if (category !== undefined) {
         product.category = String(category).trim()
       }
@@ -1529,6 +1600,7 @@ app.put(
       }
 
       await product.save()
+      publicProductsCache.expiresAt = 0
 
       console.log("✅ PRODUCT UPDATED:", product.title, `(₹${product.price})`)
 
@@ -1556,6 +1628,7 @@ app.delete(
     const productId = req.params.id
 
     await Product.findByIdAndDelete(productId)
+    publicProductsCache.expiresAt = 0
 
     await User.updateMany(
       {},
@@ -1625,28 +1698,21 @@ app.put(
 app.post(
   "/users/create",
   protect,
-  allowRoles("admin", "distributor", "seller"),
+  allowRoles("admin", "distributor", "super_ds", "seller", "user"),
   async (req, res) => {
     try {
       const { parentId, email, password, role, assignedProducts, fullName, name: inputName, phone, address, category } = req.body
 
-      /* ── Role-based creation rules ── */
-      if (req.user.role === "distributor") {
-        // Distributor → sirf distributor ya seller bana sakta hai, user nahi
-        if (!["distributor", "seller"].includes(role)) {
-          return res.status(403).json({
-            message: "Distributor sirf Distributor ya Seller bana sakta hai"
-          })
-        }
-      }
-
-      if (req.user.role === "seller") {
-        // Seller → sirf seller ya user bana sakta hai
-        if (!["seller", "user"].includes(role)) {
-          return res.status(403).json({
-            message: "Seller sirf Seller ya User bana sakta hai"
-          })
-        }
+      /* ── Flexible Role & Admin Permission Check ── */
+      const [actorUser, ppcSettings] = await Promise.all([
+        User.findById(req.user.id).select("role canCreateUsers canCreateDS"),
+        PPCSettings.getSettings(),
+      ])
+      const allowedRoles = getAllowedCreationRoles(actorUser, ppcSettings, { includeSuperDSForAdmin: true })
+      if (!allowedRoles.includes(role)) {
+        return res.status(403).json({
+          message: `Aap "${role}" account create karne ke liye authorized nahi hain (Admin permission check karein)`
+        })
       }
 
       // ⭐ Auto disambiguate duplicate email if email exists
@@ -1738,9 +1804,12 @@ app.get(
     try {
 
       const users = await User.find({
-        role: { $in: ["seller", "distributor", "user"] }
+        role: { $in: ["seller", "super_ds", "distributor", "user"] }
       })
-        .select("name fullName email role phone address parentId isBlocked isDeleted blockedAt deletedAt createdAt")
+        .select(
+          "name fullName email role phone address parentId isBlocked isDeleted blockedAt deletedAt createdAt " +
+          "isVendor canCreateUsers canCreateDS drpWallet vendorWallet royaltyWallet rankUpdatedAt downgradedAt"
+        )
         .sort({ createdAt: -1 })
         .lean()
 
@@ -1749,6 +1818,48 @@ app.get(
     } catch (err) {
       console.error("Get users error:", err)
       return res.status(500).json({ message: "Failed to fetch users" })
+    }
+  }
+)
+
+/* =====================================================
+   ADMIN → UPDATE USER PERMISSIONS (Vendor / Create User / Create DS)
+===================================================== */
+app.put(
+  "/admin/user-permissions/:id",
+  protect,
+  allowRoles("admin"),
+  async (req, res) => {
+    try {
+      const target = await User.findById(req.params.id)
+      if (!target || target.isDeleted) {
+        return res.status(404).json({ message: "User not found" })
+      }
+      if (target.role === "admin") {
+        return res.status(400).json({ message: "Admin permissions cannot be modified here" })
+      }
+
+      const { isVendor, canCreateUsers, canCreateDS } = req.body
+      if (isVendor !== undefined) target.isVendor = Boolean(isVendor)
+      if (canCreateUsers !== undefined) target.canCreateUsers = Boolean(canCreateUsers)
+      if (canCreateDS !== undefined) target.canCreateDS = Boolean(canCreateDS)
+
+      await target.save()
+
+      return res.json({
+        success: true,
+        user: {
+          _id: target._id,
+          name: target.name,
+          isVendor: target.isVendor,
+          canCreateUsers: target.canCreateUsers,
+          canCreateDS: target.canCreateDS,
+        },
+        message: "Permissions updated successfully",
+      })
+    } catch (err) {
+      console.error("Update user permissions error:", err)
+      return res.status(500).json({ message: err.message })
     }
   }
 )
@@ -2343,7 +2454,15 @@ app.get("/users/wallet/me", protect, async (req, res) => {
    Admin Approve → Auto Create User + Temp Password
 =====================================================*/
 
+// Single-flight lock so double-clicked Approve / Reject cannot race or create duplicate accounts
+const inFlightRequestOps = new Set()
+
 app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res) => {
+  const reqId = String(req.params.id)
+  if (inFlightRequestOps.has(reqId)) {
+    return res.status(409).json({ success: false, message: "Request approval already in progress" })
+  }
+  inFlightRequestOps.add(reqId)
   try {
 
     console.log("🔥 APPROVE REQUEST ID =", req.params.id)
@@ -2359,6 +2478,74 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
 
     if (request.status === "rejected")
       return res.status(400).json({ message: "Already rejected" })
+
+    /* ── 1. SINGLE-ID RANK UPGRADE APPROVAL (same System ID & teams preserved!) ── */
+    if (request.type === "rank_upgrade") {
+      const targetUser = await User.findById(request.requestedBy || request.requestedForId)
+      if (!targetUser || targetUser.isDeleted) {
+        return res.status(404).json({ message: "Target user not found" })
+      }
+      if (!["seller", "super_ds", "distributor"].includes(request.targetRole)) {
+        return res.status(400).json({ message: "Invalid targetRank in request" })
+      }
+
+      await applyRankTransition(targetUser, request.targetRole, { isDowngrade: false })
+
+      request.status = "approved"
+      request.approvedAt = new Date()
+      request.createdUserId = targetUser._id
+      request.createdUserName = targetUser.name
+      request.createdUserEmail = targetUser.email
+      await request.save()
+
+      const rankDisplay = request.targetRole === "seller" ? "Direct Seller (DS)" : request.targetRole === "super_ds" ? "Super DS" : "Distributor"
+      try {
+        await createNotif(
+          targetUser._id,
+          "general",
+          `🎉 Badhai ho! Admin ne aapki ID (${targetUser.name}) ko ${rankDisplay} par upgrade kar diya hai!`,
+          { senderName: "Admin", senderRole: "admin", targetPage: "ppc-wallet" }
+        )
+      } catch (ne) { console.warn("Upgrade notif err:", ne.message) }
+
+      return res.json({
+        success: true,
+        upgraded: true,
+        user: { id: targetUser._id, name: targetUser.name, email: targetUser.email, role: targetUser.role }
+      })
+    }
+
+    /* ── 2. VENDOR ACCESS APPROVAL ── */
+    if (request.type === "vendor_access") {
+      const targetUser = await User.findById(request.requestedBy || request.requestedForId)
+      if (!targetUser || targetUser.isDeleted) {
+        return res.status(404).json({ message: "Target user not found" })
+      }
+      targetUser.isVendor = true
+      await targetUser.save()
+
+      request.status = "approved"
+      request.approvedAt = new Date()
+      request.createdUserId = targetUser._id
+      request.createdUserName = targetUser.name
+      request.createdUserEmail = targetUser.email
+      await request.save()
+
+      try {
+        await createNotif(
+          targetUser._id,
+          "general",
+          `🛍️ Mubarak ho! Admin ne aapka Vendor Panel activate kar diya hai. Ab aap products add kar sakte hain!`,
+          { senderName: "Admin", senderRole: "admin", targetPage: "vendor-panel" }
+        )
+      } catch (ne) { console.warn("Vendor notif err:", ne.message) }
+
+      return res.json({
+        success: true,
+        vendorApproved: true,
+        user: { id: targetUser._id, name: targetUser.name, email: targetUser.email, isVendor: true }
+      })
+    }
 
     const cleanEmail = request.email.trim().toLowerCase()
     const finalEmail = await ensureUniqueEmail(cleanEmail)
@@ -2462,6 +2649,8 @@ else if (request.assignAllProducts) {
   } catch (err) {
     console.error(err)
     res.status(500).json({ message: err.message })
+  } finally {
+    inFlightRequestOps.delete(reqId)
   }
 })
 
@@ -2470,18 +2659,26 @@ else if (request.assignAllProducts) {
 ===================================================== */
 
 app.post("/requests/reject/:id", protect, allowRoles("admin"), async (req, res) => {
+  const reqId = String(req.params.id)
+  if (inFlightRequestOps.has(reqId)) {
+    return res.status(409).json({ success: false, message: "Request action already in progress" })
+  }
+  inFlightRequestOps.add(reqId)
   try {
 
     console.log("🔥 REJECT REQUEST ID =", req.params.id)   // ⭐ DEBUG
 
-    const request = await UserRequest.findById(req.params.id)
+    const request = await UserRequest.findOneAndUpdate(
+      { _id: req.params.id, status: "pending" },
+      { $set: { status: "rejected", rejectedAt: new Date() } },
+      { new: true }
+    )
 
-    if (!request)
-      return res.status(404).json({ message: "Request not found" })
-
-    request.status = "rejected"
-    request.rejectedAt = new Date()  // ⭐ NEW - reject time bhi record karo
-    await request.save()
+    if (!request) {
+      const existing = await UserRequest.findById(req.params.id).select("status").lean()
+      if (!existing) return res.status(404).json({ message: "Request not found" })
+      return res.status(400).json({ message: `Already ${existing.status}` })
+    }
 
     // 🔔 Notification — requester + requestedFor ko batao
     try {
@@ -2499,6 +2696,8 @@ app.post("/requests/reject/:id", protect, allowRoles("admin"), async (req, res) 
 
   } catch (err) {
     return res.status(500).json({ message: err.message })
+  } finally {
+    inFlightRequestOps.delete(reqId)
   }
 })
 
@@ -3029,11 +3228,18 @@ app.get("/check-email", async (req, res) => {
    POST /settings/email-domain  → admin domain set kare
 ===================================================== */
 
-// GET — public: koi bhi (including referral form) domain fetch kar sakta hai
+// GET — public: koi bhi (including referral form) domain fetch kar sakta hai (15s cached)
+let emailDomainCache = { value: null, expiresAt: 0 }
 app.get("/settings/email-domain", async (req, res) => {
   try {
-    const setting = await Settings.findOne({ key: "emailDomain" })
-    res.json({ domain: setting?.value || "@educa.com" })
+    const now = Date.now()
+    if (emailDomainCache.value && emailDomainCache.expiresAt > now) {
+      return res.json({ domain: emailDomainCache.value })
+    }
+    const setting = await Settings.findOne({ key: "emailDomain" }).lean()
+    const domain = setting?.value || "@educa.com"
+    emailDomainCache = { value: domain, expiresAt: now + 15000 }
+    res.json({ domain })
   } catch (err) {
     res.json({ domain: "@educa.com" })
   }
@@ -3058,6 +3264,7 @@ app.post(
         { key: "emailDomain", value: domain },
         { upsert: true, new: true }
       )
+      emailDomainCache = { value: domain, expiresAt: Date.now() + 15000 }
 
       res.json({ success: true, domain })
     } catch (err) {
@@ -3297,9 +3504,13 @@ app.get("/health", (req, res) => {
 /* =====================================================
    SERVER START
 ===================================================== */
-app.listen(PORT, "0.0.0.0", () => {
+const httpServer = app.listen(PORT, "0.0.0.0", 4096, () => {
   console.log(`✅ Backend running on http://0.0.0.0:${PORT}`)
 })
+httpServer.on("error", (err) => console.warn("⚠️ HTTP server socket warning:", err.message))
+httpServer.keepAliveTimeout = 65000
+httpServer.headersTimeout = 66000
+httpServer.requestTimeout = 30000
 
  
 

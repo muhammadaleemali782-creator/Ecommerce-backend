@@ -24,7 +24,7 @@ const withdrawalRequestSchema = new mongoose.Schema(
 
     userRole: {
       type: String,
-      enum: ["distributor", "seller"],
+      enum: ["distributor", "super_ds", "seller", "user"],
       required: true
     },
 
@@ -39,7 +39,9 @@ const withdrawalRequestSchema = new mongoose.Schema(
         "sellerWalletAsSeller",
         "userWallet",
         "userWalletAsSeller",
-        "royaltyWallet"
+        "royaltyWallet",
+        "drpWallet",
+        "vendorWallet"
       ],
       required: true,
       index: true

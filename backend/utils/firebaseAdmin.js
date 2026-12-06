@@ -25,7 +25,11 @@ export function getFirebaseAdmin() {
   }
 
   try {
-    const serviceAccount = JSON.parse(raw)
+    const cleaned = raw.trim().replace(/^['"]|['"]$/g, "")
+    const serviceAccount = JSON.parse(cleaned)
+    if (typeof serviceAccount.private_key === "string") {
+      serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n")
+    }
     firebaseApp = admin.initializeApp({
       credential: admin.credential.cert(serviceAccount),
     })

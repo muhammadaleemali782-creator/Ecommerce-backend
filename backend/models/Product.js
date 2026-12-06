@@ -63,6 +63,57 @@ const productSchema = new mongoose.Schema(
       default: 1,
       min: 0
     },
+
+    // ⭐ DIRECT SELLER DRP (₹ Cash Commission for DS Only)
+    // null = fallback to global PPCSettings.drpDefaultType / drpDefaultValue
+    drpType: {
+      type: String,
+      enum: ["percent", "fixed", null],
+      default: null
+    },
+
+    drpValue: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+
+    // ⭐ MEESHO-STYLE VENDOR PRODUCT WORKFLOW
+    vendorId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+      index: true
+    },
+
+    vendorBasePrice: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+
+    vendorStatus: {
+      type: String,
+      enum: ["none", "pending_review", "approved", "rejected"],
+      default: "none",
+      index: true
+    },
+
+    vendorNote: {
+      type: String,
+      default: ""
+    },
+
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
+    },
+
+    reviewedAt: {
+      type: Date,
+      default: null
+    },
     
     // ⭐ Role-based Product Assignment
     // null = Admin product (sab ko visible)

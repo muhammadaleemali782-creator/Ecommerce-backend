@@ -31,9 +31,16 @@ const commissionSchema = new mongoose.Schema(
       default: 40
     },
     
+    commissionType: {
+      type: String,
+      enum: ["ppc", "drp", "vendor"],
+      default: "ppc",
+      index: true
+    },
+
     positionType: {
       type: String,
-      enum: ["direct", "parent", "distributor"],
+      enum: ["direct", "parent", "distributor", "ds_drp", "vendor_payout"],
       default: "direct"
     },
     
@@ -85,5 +92,15 @@ const commissionSchema = new mongoose.Schema(
 
 commissionSchema.index({ toUser: 1, orderId: 1 })
 commissionSchema.index({ orderId: 1 })
+commissionSchema.index(
+  { orderId: 1, toUser: 1, positionType: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      orderId: { $exists: true, $type: "objectId" },
+      toUser: { $exists: true, $type: "objectId" }
+    }
+  }
+)
 
 export default mongoose.model("Commission", commissionSchema)
