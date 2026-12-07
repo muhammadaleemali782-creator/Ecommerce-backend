@@ -3,11 +3,13 @@ import protect from "../middleware/auth.js"
 import allowRoles from "../middleware/allowRoles.js"
 import User from "../models/User.js"
 import UserRequest from "../models/UserRequest.js"
+import PPCSettings from "../models/PPCSettings.js"
 import { notifyNewUserRequest, createNotif } from "../utils/notifHelper.js"
 import {
   getRankStatus,
   applyRankTransition,
   checkAndRunWeeklyRankMaintenance,
+  findNearestDistributor,
 } from "../services/rankService.js"
 
 const router = express.Router()
@@ -50,6 +52,13 @@ router.post("/request-upgrade", protect, async (req, res) => {
       return res.status(400).json({ success: false, message: "Next rank available nahi hai." })
     }
 
+    if (status.inCooldown) {
+      return res.status(400).json({
+        success: false,
+        message: `Pichli upgrade request reject hui thi — ab aap ${status.cooldownDaysLeft} din baad (${new Date(status.cooldownUntil).toLocaleDateString("en-IN")}) dobara request bhej sakte hain.`,
+      })
+    }
+
     if (!status.eligibleForUpgrade) {
       return res.status(400).json({
         success: false,
@@ -60,13 +69,21 @@ router.post("/request-upgrade", protect, async (req, res) => {
     if (status.pendingRequest) {
       return res.status(400).json({
         success: false,
-        message: "Aapki upgrade request already Admin review me pending hai.",
+        message: status.pendingRequest.approvalStage === "distributor_pending"
+          ? "Aapki upgrade request abhi Distributor approval ke liye pending hai."
+          : "Aapki upgrade request already Admin review me pending hai.",
       })
     }
+
+    // Two-stage flow: if an active Distributor sits upline, Stage 1 = distributor_pending -> Stage 2 = admin_pending
+    const nearestDist = user.parentId ? await findNearestDistributor(user.parentId) : null
+    const approvalStage = nearestDist ? "distributor_pending" : "admin_pending"
 
     const newReq = await UserRequest.create({
       type: "rank_upgrade",
       targetRole: status.nextRole,
+      approvalStage,
+      pendingDistributorId: nearestDist?._id || null,
       qualifyingOrderId: status.bestOrderId || null,
       qualifyingPPC: status.bestOrderPPC || 0,
       isReUpgrade: Boolean(status.isReUpgrade),
@@ -79,14 +96,23 @@ router.post("/request-upgrade", protect, async (req, res) => {
     })
 
     try {
-      const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
-      await notifyNewUserRequest({
-        request: newReq,
-        requesterName: user.name,
-        requesterRole: user.role,
-        requesterId: user._id,
-        adminIds: admins.map(a => a._id),
-      })
+      if (nearestDist) {
+        await createNotif(
+          nearestDist._id,
+          "general",
+          `🏅 Upgrade Approval Needed: ${user.fullName || user.name} (${user.name}) ne ${status.nextRoleLabel} ke liye request bheji hai. Pehle aap approve/reject karein.`,
+          { senderName: user.name, senderRole: user.role, targetPage: "dashboard" }
+        )
+      } else {
+        const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+        await notifyNewUserRequest({
+          request: newReq,
+          requesterName: user.name,
+          requesterRole: user.role,
+          requesterId: user._id,
+          adminIds: admins.map(a => a._id),
+        })
+      }
     } catch (ne) {
       console.warn("Rank upgrade notif error:", ne.message)
     }
@@ -94,13 +120,141 @@ router.post("/request-upgrade", protect, async (req, res) => {
     res.status(201).json({
       success: true,
       request: newReq,
-      message: `${status.nextRoleLabel} upgrade request Admin ko bhej di gayi hai!`,
+      message: nearestDist
+        ? `${status.nextRoleLabel} upgrade request pehle Distributor (${nearestDist.fullName || nearestDist.name}) ko bhej di gayi hai — approve hone ke baad Admin final approval karega!`
+        : `${status.nextRoleLabel} upgrade request Admin ko bhej di gayi hai!`,
     })
   } catch (err) {
     console.error("Request upgrade error:", err)
     res.status(500).json({ success: false, message: err.message || "Upgrade request failed" })
   } finally {
     inFlightRankUpgrade.delete(uid)
+  }
+})
+
+/* ── DISTRIBUTOR STAGE 1 APPROVAL QUEUE & DECISIONS ── */
+router.get("/distributor-requests", protect, allowRoles("distributor"), async (req, res) => {
+  try {
+    const [requests, settings] = await Promise.all([
+      UserRequest.find({
+        type: "rank_upgrade",
+        status: "pending",
+        approvalStage: "distributor_pending",
+        pendingDistributorId: req.user.id,
+      })
+        .populate("requestedBy", "name fullName role email phone")
+        .populate("qualifyingOrderId", "total items createdAt")
+        .sort({ createdAt: -1 })
+        .lean(),
+      PPCSettings.getSettings(),
+    ])
+    res.json({
+      success: true,
+      requests,
+      cooldownDays: Number(settings?.rankRules?.rankCooldownDays ?? 7),
+    })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+router.post("/distributor-approve/:id", protect, allowRoles("distributor"), async (req, res) => {
+  const reqKey = `dist:${req.params.id}`
+  if (inFlightRankUpgrade.has(reqKey)) {
+    return res.status(409).json({ success: false, message: "Approval already in progress" })
+  }
+  inFlightRankUpgrade.add(reqKey)
+  try {
+    const reqDoc = await UserRequest.findById(req.params.id)
+    if (!reqDoc || reqDoc.type !== "rank_upgrade") {
+      return res.status(404).json({ success: false, message: "Upgrade request not found" })
+    }
+    if (reqDoc.status !== "pending" || reqDoc.approvalStage !== "distributor_pending") {
+      return res.status(400).json({ success: false, message: `Request already ${reqDoc.approvalStage || reqDoc.status}` })
+    }
+    if (String(reqDoc.pendingDistributorId) !== String(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Ye request aapke network ke liye nahi hai" })
+    }
+
+    reqDoc.approvalStage = "admin_pending"
+    reqDoc.distributorDecisionBy = req.user.id
+    reqDoc.distributorApprovedAt = new Date()
+    await reqDoc.save()
+
+    try {
+      const [admins, distDoc, requester] = await Promise.all([
+        User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean(),
+        User.findById(req.user.id).select("name fullName").lean(),
+        User.findById(reqDoc.requestedBy).select("name role").lean(),
+      ])
+      await notifyNewUserRequest({
+        request: reqDoc,
+        requesterName: requester?.name || reqDoc.name,
+        requesterRole: requester?.role || "user",
+        requesterId: reqDoc.requestedBy,
+        adminIds: admins.map(a => a._id),
+      })
+      await createNotif(
+        reqDoc.requestedBy,
+        "general",
+        `✅ Distributor (${distDoc?.fullName || distDoc?.name || req.user.name}) ne aapki upgrade request approve kar di hai — ab Admin final approval ke liye bhej di gayi hai!`,
+        { senderName: req.user.name, senderRole: "distributor", targetPage: "ppc-wallet" }
+      )
+    } catch (ne) { console.warn("Dist approve notif err:", ne.message) }
+
+    res.json({ success: true, message: "✅ Request approved aur Admin ke final approval ke liye bhej di gayi!", request: reqDoc })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  } finally {
+    inFlightRankUpgrade.delete(reqKey)
+  }
+})
+
+router.post("/distributor-reject/:id", protect, allowRoles("distributor"), async (req, res) => {
+  const reqKey = `dist:${req.params.id}`
+  if (inFlightRankUpgrade.has(reqKey)) {
+    return res.status(409).json({ success: false, message: "Action already in progress" })
+  }
+  inFlightRankUpgrade.add(reqKey)
+  try {
+    const reqDoc = await UserRequest.findById(req.params.id)
+    if (!reqDoc || reqDoc.type !== "rank_upgrade") {
+      return res.status(404).json({ success: false, message: "Upgrade request not found" })
+    }
+    if (reqDoc.status !== "pending" || reqDoc.approvalStage !== "distributor_pending") {
+      return res.status(400).json({ success: false, message: `Request already ${reqDoc.approvalStage || reqDoc.status}` })
+    }
+    if (String(reqDoc.pendingDistributorId) !== String(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Ye request aapke network ke liye nahi hai" })
+    }
+
+    const settings = await PPCSettings.getSettings()
+    const cooldownDays = Math.max(1, Number(settings?.rankRules?.rankCooldownDays ?? 7))
+    const now = new Date()
+    const cooldownUntil = new Date(now.getTime() + cooldownDays * 24 * 60 * 60 * 1000)
+
+    reqDoc.status = "rejected"
+    reqDoc.approvalStage = "rejected"
+    reqDoc.rejectedAt = now
+    reqDoc.cooldownUntil = cooldownUntil
+    reqDoc.distributorDecisionBy = req.user.id
+    reqDoc.adminNote = String(req.body?.reason || "Rejected by Distributor").trim()
+    await reqDoc.save()
+
+    try {
+      await createNotif(
+        reqDoc.requestedBy,
+        "rejected",
+        `❌ Distributor ne aapki upgrade request reject kar di hai. Ab aap ${cooldownDays} din baad (${cooldownUntil.toLocaleDateString("en-IN")}) dobara request bhej sakte hain.`,
+        { senderName: req.user.name, senderRole: "distributor", targetPage: "ppc-wallet" }
+      )
+    } catch (ne) { console.warn("Dist reject notif err:", ne.message) }
+
+    res.json({ success: true, cooldownDays, cooldownUntil, message: `❌ Request rejected (${cooldownDays} din ka cooldown lagu ho gaya).` })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  } finally {
+    inFlightRankUpgrade.delete(reqKey)
   }
 })
 
@@ -137,6 +291,16 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
     const rankOrder = { user: 1, seller: 2, super_ds: 3, distributor: 4 }
     const isDowngrade = rankOrder[targetRole] < rankOrder[target.role]
     await applyRankTransition(target, targetRole, { isDowngrade })
+
+    // Clear any pending upgrade requests or prior rejection cooldowns when Admin directly updates rank
+    await UserRequest.updateMany(
+      { requestedBy: target._id, type: "rank_upgrade", status: "pending" },
+      { $set: { status: "approved", approvalStage: "approved", approvedAt: new Date() } }
+    )
+    await UserRequest.updateMany(
+      { requestedBy: target._id, type: "rank_upgrade", status: "rejected", cooldownUntil: { $gt: new Date() } },
+      { $set: { cooldownUntil: null } }
+    )
 
     try {
       await createNotif(

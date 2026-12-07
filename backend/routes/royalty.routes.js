@@ -25,7 +25,7 @@ router.get("/status", protect, allowRoles("admin", "distributor"), async (req, r
       {
         $match: {
           positionType: "distributor",
-          commissionType: { $nin: ["drp", "vendor"] },
+          commissionType: { $nin: ["drp", "vendor", "company_ppc"] },
           createdAt: { $gte: cycleStart }
         }
       },
@@ -118,7 +118,7 @@ export const executeRoyaltyDisbursement = async ({ disbursedBy = null }) => {
     {
       $match: {
         positionType: "distributor",
-        commissionType: { $nin: ["drp", "vendor"] },
+        commissionType: { $nin: ["drp", "vendor", "company_ppc"] },
         createdAt: { $gte: cycleStart }
       }
     },

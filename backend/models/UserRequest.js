@@ -170,6 +170,38 @@ const requestSchema = new mongoose.Schema({
     default: ""
   },
 
+  /* ================= TWO-STAGE RANK UPGRADE (DISTRIBUTOR → ADMIN) & COOLDOWN ================= */
+  approvalStage: {
+    type: String,
+    enum: ["distributor_pending", "admin_pending", "approved", "rejected"],
+    default: "admin_pending",
+    index: true
+  },
+
+  pendingDistributorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    default: null,
+    index: true
+  },
+
+  distributorDecisionBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    default: null
+  },
+
+  distributorApprovedAt: {
+    type: Date,
+    default: null
+  },
+
+  cooldownUntil: {
+    type: Date,
+    default: null,
+    index: true
+  },
+
   /* ================= SOURCE / REFERRAL ================= */
   source: {
     type: String,

@@ -98,7 +98,7 @@ const userSchema = new mongoose.Schema(
     /* ================= ROLE & HIERARCHY ================= */
     role: {
       type: String,
-      enum: ["admin", "distributor", "super_ds", "seller", "user"],
+      enum: ["admin", "digital_marketing", "distributor", "super_ds", "seller", "user"],
       default: "seller",
       index: true
     },
@@ -357,6 +357,21 @@ const userSchema = new mongoose.Schema(
     totalWithdrawn: {
       type: Number,
       default: 0
+    },
+
+    /* =====================================================
+       🏢 COMPANY ACCOUNT WALLET (Unclaimed PPC Shares ₹)
+    ===================================================== */
+    companyWallet: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+
+    totalCompanyPPCEarned: {
+      type: Number,
+      default: 0,
+      min: 0
     },
 
 

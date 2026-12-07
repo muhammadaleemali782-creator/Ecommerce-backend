@@ -34,7 +34,7 @@ const findNearestSeller = async (userId, visited = new Set()) => {
   const user = await User.findById(userId).select("_id role parentId isDeleted")
   if (!user || user.isDeleted) return null
   if (user.role === "seller" || user.role === "super_ds") return user
-  if (user.role === "distributor" || user.role === "admin") return null // stop
+  if (user.role === "distributor" || user.role === "admin" || user.role === "digital_marketing") return null // stop
   // user/other role → go up
   return findNearestSeller(user.parentId, visited)
 }
@@ -62,6 +62,12 @@ router.post("/", protect, async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ msg: "Unauthorized" })
     const me = await User.findById(req.user.id)
     if (!me) return res.status(404).json({ msg: "User not found" })
+
+    if (me.role === "digital_marketing") {
+      return res.status(403).json({
+        msg: "Digital Marketing account ko order lagane ka access nahi hai — sirf users ko assign/route kar sakte ho."
+      })
+    }
 
     const { onBehalfOfId: rawBehalfId, ...orderBody } = req.body
     let behalfUser = null

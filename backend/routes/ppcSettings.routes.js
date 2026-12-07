@@ -48,6 +48,10 @@ router.post("/update", auth, allowRoles("admin"), async (req, res) => {
 
     if (basePPCValue !== undefined) settings.basePPCValue = Number(basePPCValue)
 
+    if (req.body.equalThreeWaySplit !== undefined) {
+      settings.equalThreeWaySplit = Boolean(req.body.equalThreeWaySplit)
+    }
+
     if (distributionRates) {
       if (distributionRates.direct !== undefined)      settings.distributionRates.direct      = Number(distributionRates.direct)
       if (distributionRates.parent !== undefined)      settings.distributionRates.parent      = Number(distributionRates.parent)
@@ -209,6 +213,7 @@ router.post("/update", auth, allowRoles("admin"), async (req, res) => {
         "weeklyMaintainDistributorPPC",
         "reUpgradeSuperDSPPC",
         "reUpgradeDistributorPPC",
+        "rankCooldownDays",
       ]
       for (const f of numFields) {
         if (r[f] !== undefined && r[f] !== "") settings.rankRules[f] = Math.max(0, Number(r[f]) || 0)
@@ -433,6 +438,31 @@ router.post("/run-salary-payout", auth, allowRoles("admin"), async (req, res) =>
     const { executeMonthlySalaryPayout } = await import("../services/salaryPayoutService.js")
     const result = await executeMonthlySalaryPayout({ triggeredBy: "admin_manual" })
     res.json(result)
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+// ⭐ Admin views Company Account (Unclaimed PPC Wallet + ledger)
+router.get("/company-account", auth, allowRoles("admin"), async (req, res) => {
+  try {
+    const adminAcc = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+      .sort({ createdAt: 1 })
+      .select("_id name fullName email companyWallet totalCompanyPPCEarned")
+      .lean()
+    const ledger = await Commission.find({ commissionType: "company_ppc", status: { $ne: "rejected" } })
+      .populate("fromUser", "name fullName role")
+      .populate("orderId", "total createdAt")
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean()
+    res.json({
+      success: true,
+      companyWallet: adminAcc?.companyWallet || 0,
+      totalCompanyPPCEarned: adminAcc?.totalCompanyPPCEarned || 0,
+      accountName: adminAcc?.fullName || adminAcc?.name || "Company Account",
+      ledger,
+    })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })
   }

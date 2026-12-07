@@ -61,6 +61,8 @@ const saveCommission = async ({
 
   if (commissionType === "vendor") {
     if (recipient.role === "admin") return
+  } else if (commissionType === "company_ppc") {
+    if (recipient.role !== "admin") return
   } else if (commissionType === "drp") {
     if (!["seller", "super_ds"].includes(recipient.role)) {
       console.log(`🚫 DRP Skipped: ${recipient.name} (${recipient.role}) — DRP is strictly for DS / direct Super DS`)
@@ -362,7 +364,7 @@ export const createPPCCommissionFromOrder = async (order) => {
     // Prevent duplicate PPC/DRP processing for same order
     const existingPpcDrp = await Commission.findOne({
       orderId: order._id,
-      commissionType: { $in: ["ppc", "drp"] }
+      commissionType: { $in: ["ppc", "drp", "company_ppc"] }
     }).lean()
     if (existingPpcDrp) {
       console.log("⚠️ PPC/DRP already processed for order:", order._id)
@@ -413,9 +415,12 @@ export const createPPCCommissionFromOrder = async (order) => {
     const dsNode = sellerDoc.role === "seller" ? sellerDoc : null
     const drpEarner = ["seller", "super_ds"].includes(sellerDoc.role) ? sellerDoc : null
 
+    // Always pick strictly the 2 closest Super DS above (even if 100 Super DS exist in chain)
     const directSuperDS = sellerDoc.role === "super_ds"
       ? sellerDoc
-      : (dsNode?.parentId ? await findAncestorByRole(dsNode.parentId, "super_ds", ["admin", "distributor"]) : null)
+      : (["seller", "user"].includes(sellerDoc.role) && sellerDoc.parentId)
+        ? await findAncestorByRole(sellerDoc.parentId, "super_ds", ["admin", "distributor"])
+        : null
 
     const parentSuperDS = directSuperDS?.parentId
       ? await findAncestorByRole(directSuperDS.parentId, "super_ds", ["admin", "distributor"])
@@ -466,17 +471,58 @@ export const createPPCCommissionFromOrder = async (order) => {
 
     if (totalPPC <= 0) return
 
-    // ── 5. PPC DISTRIBUTION (Super DS + Distributor ONLY; read dynamic rates from settings) ──
-    const distRates = settings.distributionRates || { direct: 50, parent: 25, distributor: 25 }
-    const userRates = settings.userOrderDistributionRates || { directSeller: 50, distributor: 50 }
+    // ── 5. PPC 3-WAY SPLIT (Closest 2 Super DS + Distributor; Unclaimed slots → Company Account) ──
+    const poolRupees = Math.round(totalPPC * ppcRate * 100) / 100
+    const isEqual3 = settings.equalThreeWaySplit !== false
+    const distRates = settings.distributionRates || { direct: 33.34, parent: 33.33, distributor: 33.33 }
 
-    const directPct = isUserOrder ? Number(userRates.directSeller ?? 50) : Number(distRates.direct ?? 50)
-    const parentPct = isUserOrder ? 0 : Number(distRates.parent ?? 25)
-    let remainingForDist = isUserOrder ? Number(userRates.distributor ?? 50) : Number(distRates.distributor ?? 25)
+    const slot1Pct = isEqual3 ? 33.33 : Number(distRates.direct ?? 33.34)
+    const slot2Pct = isEqual3 ? 33.33 : Number(distRates.parent ?? 33.33)
+    const slot3Pct = isEqual3 ? 33.34 : Number(distRates.distributor ?? 33.33)
 
-    // A) Direct Super DS share (atomic $inc)
-    if (directSuperDS && directPct > 0) {
-      const rupees = Math.round(totalPPC * ppcRate * (directPct / 100) * 100) / 100
+    const slot1Rupees = isEqual3
+      ? Math.round((poolRupees / 3) * 100) / 100
+      : Math.round(poolRupees * (slot1Pct / 100) * 100) / 100
+    const slot2Rupees = isEqual3
+      ? Math.round((poolRupees / 3) * 100) / 100
+      : Math.round(poolRupees * (slot2Pct / 100) * 100) / 100
+    const slot3Rupees = isEqual3
+      ? Math.max(0, Math.round((poolRupees - slot1Rupees - slot2Rupees) * 100) / 100)
+      : Math.round(poolRupees * (slot3Pct / 100) * 100) / 100
+
+    let cachedCompanyAcc = undefined
+    const creditCompanySlot = async (positionType, pct, rupees, level) => {
+      if (rupees <= 0) return
+      if (cachedCompanyAcc === undefined) {
+        const list = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id name fullName").limit(1).lean()
+        cachedCompanyAcc = list?.[0] || null
+      }
+      if (!cachedCompanyAcc?._id) return
+      const saved = await saveCommission({
+        commissionType:  "company_ppc",
+        fromUser:        order.userId || order.sellerId,
+        toUser:          cachedCompanyAcc._id,
+        orderId:         order._id,
+        ppcCount:        totalPPC,
+        ppcBaseRate:     ppcRate,
+        positionType,
+        percentageShare: pct,
+        rupeeValue:      rupees,
+        walletType:      "companyWallet",
+        level,
+        isUserOrder,
+        chainInfo,
+      })
+      if (saved) {
+        await User.findByIdAndUpdate(cachedCompanyAcc._id, {
+          $inc: { companyWallet: rupees, totalCompanyPPCEarned: rupees }
+        })
+        console.log(`🏦 Company Account (${positionType}) → ₹${rupees} (${pct}%) → companyWallet`)
+      }
+    }
+
+    // A) Closest Super DS share (Slot 1) or Company Account if missing
+    if (directSuperDS && slot1Rupees > 0) {
       const saved = await saveCommission({
         commissionType:  "ppc",
         fromUser:        order.userId || order.sellerId,
@@ -485,8 +531,8 @@ export const createPPCCommissionFromOrder = async (order) => {
         ppcCount:        totalPPC,
         ppcBaseRate:     ppcRate,
         positionType:    "direct",
-        percentageShare: directPct,
-        rupeeValue:      rupees,
+        percentageShare: slot1Pct,
+        rupeeValue:      slot1Rupees,
         walletType:      "userWallet",
         level:           1,
         isUserOrder,
@@ -503,15 +549,14 @@ export const createPPCCommissionFromOrder = async (order) => {
           const newPPC = updatedSds.userWalletAsSeller || 0
           await checkAndNotifyLevelUp(updatedSds._id, "userWallet", newPPC - totalPPC, newPPC, updatedSds.role)
         }
-        console.log(`✅ Direct Super DS ${directSuperDS.name} → ${totalPPC} PPC (${directPct}% = ₹${rupees})`)
+        console.log(`✅ Direct Super DS #1 ${directSuperDS.name} → ${totalPPC} PPC (${slot1Pct}% = ₹${slot1Rupees})`)
       }
-    } else {
-      remainingForDist += directPct
+    } else if (slot1Rupees > 0) {
+      await creditCompanySlot("company_direct", slot1Pct, slot1Rupees, 1)
     }
 
-    // B) Parent Super DS share (atomic $inc)
-    if (parentSuperDS && parentPct > 0) {
-      const rupees = Math.round(totalPPC * ppcRate * (parentPct / 100) * 100) / 100
+    // B) 2nd Closest Super DS share (Slot 2) or Company Account if missing
+    if (parentSuperDS && slot2Rupees > 0) {
       const saved = await saveCommission({
         commissionType:  "ppc",
         fromUser:        order.userId || order.sellerId,
@@ -520,8 +565,8 @@ export const createPPCCommissionFromOrder = async (order) => {
         ppcCount:        totalPPC,
         ppcBaseRate:     ppcRate,
         positionType:    "parent",
-        percentageShare: parentPct,
-        rupeeValue:      rupees,
+        percentageShare: slot2Pct,
+        rupeeValue:      slot2Rupees,
         walletType:      "sellerWalletAsSeller",
         level:           2,
         isUserOrder,
@@ -538,15 +583,14 @@ export const createPPCCommissionFromOrder = async (order) => {
           const newPPC = updatedPSds.sellerWalletAsSeller || 0
           await checkAndNotifyLevelUp(updatedPSds._id, "sellerWalletAsSeller", newPPC - totalPPC, newPPC, updatedPSds.role)
         }
-        console.log(`✅ Parent Super DS ${parentSuperDS.name} → ${totalPPC} PPC (${parentPct}% = ₹${rupees})`)
+        console.log(`✅ Super DS #2 ${parentSuperDS.name} → ${totalPPC} PPC (${slot2Pct}% = ₹${slot2Rupees})`)
       }
-    } else {
-      remainingForDist += parentPct
+    } else if (slot2Rupees > 0) {
+      await creditCompanySlot("company_parent", slot2Pct, slot2Rupees, 2)
     }
 
-    // C) Distributor share (atomic $inc)
-    if (distributor && distributor.role === "distributor" && remainingForDist > 0) {
-      const distRupees = Math.round(totalPPC * ppcRate * (remainingForDist / 100) * 100) / 100
+    // C) Distributor share (Slot 3) or Company Account if missing
+    if (distributor && distributor.role === "distributor" && slot3Rupees > 0) {
       const saved = await saveCommission({
         commissionType:  "ppc",
         fromUser:        order.userId || order.sellerId,
@@ -555,8 +599,8 @@ export const createPPCCommissionFromOrder = async (order) => {
         ppcCount:        totalPPC,
         ppcBaseRate:     ppcRate,
         positionType:    "distributor",
-        percentageShare: remainingForDist,
-        rupeeValue:      distRupees,
+        percentageShare: slot3Pct,
+        rupeeValue:      slot3Rupees,
         walletType:      "sellerWallet",
         level:           3,
         isUserOrder,
@@ -585,8 +629,10 @@ export const createPPCCommissionFromOrder = async (order) => {
             }
           }
         }
-        console.log(`✅ Distributor ${distributor.name} → ${totalPPC} PPC (${remainingForDist}% = ₹${distRupees})`)
+        console.log(`✅ Distributor ${distributor.name} → ${totalPPC} PPC (${slot3Pct}% = ₹${slot3Rupees})`)
       }
+    } else if (slot3Rupees > 0) {
+      await creditCompanySlot("company_distributor", slot3Pct, slot3Rupees, 3)
     }
 
     console.log("🎉 COMMISSION ENGINE COMPLETE")
@@ -793,15 +839,16 @@ export const getMyPPCWallet = async (req, res) => {
       netDRPEarned:       Math.round(drpComms.reduce((s, c) => s + Number(c.rupeeValue || 0), 0) * 100) / 100,
     }
 
-    const calcAvgPct = (comms) => {
+    const calcAvgPct = (comms, fallback = 33.33) => {
       const totalP  = comms.reduce((s, h) => s + (h.ppcCount || 0), 0)
-      const weightP = comms.reduce((s, h) => s + (h.percentageShare || 50) * (h.ppcCount || 0), 0)
-      return totalP > 0 ? weightP / totalP : 50
+      const weightP = comms.reduce((s, h) => s + (h.percentageShare || fallback) * (h.ppcCount || 0), 0)
+      return totalP > 0 ? weightP / totalP : fallback
     }
 
-    const avgDistPct   = calcAvgPct(ppcComms.filter(h => h.walletType === "sellerWallet"))
-    const avgUserPct   = calcAvgPct(ppcComms.filter(h => h.walletType === "userWallet"))
-    const avgSellerPct = calcAvgPct(ppcComms.filter(h => h.walletType === "sellerWalletAsSeller"))
+    const defPct = settings.equalThreeWaySplit !== false ? 33.33 : (settings.distributionRates?.direct || 50)
+    const avgDistPct   = calcAvgPct(ppcComms.filter(h => h.walletType === "sellerWallet"), defPct)
+    const avgUserPct   = calcAvgPct(ppcComms.filter(h => h.walletType === "userWallet"), defPct)
+    const avgSellerPct = calcAvgPct(ppcComms.filter(h => h.walletType === "sellerWalletAsSeller"), defPct)
 
     const response = {
       name:             user.name,

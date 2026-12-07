@@ -33,14 +33,14 @@ const commissionSchema = new mongoose.Schema(
     
     commissionType: {
       type: String,
-      enum: ["ppc", "drp", "vendor"],
+      enum: ["ppc", "drp", "vendor", "company_ppc"],
       default: "ppc",
       index: true
     },
 
     positionType: {
       type: String,
-      enum: ["direct", "parent", "distributor", "ds_drp", "vendor_payout"],
+      enum: ["direct", "parent", "distributor", "ds_drp", "vendor_payout", "company_direct", "company_parent", "company_distributor"],
       default: "direct"
     },
     

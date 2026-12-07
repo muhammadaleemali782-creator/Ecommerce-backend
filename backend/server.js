@@ -117,20 +117,16 @@ import { notifyNewUserRequest, notifyRequestApproved, notifyRequestRejected, cre
 
 const getAllowedCreationRoles = (actorUser, settings, { includeSuperDSForAdmin = false } = {}) => {
   if (!actorUser) return []
+  if (actorUser.role === "digital_marketing") return []
   if (actorUser.role === "admin") {
     return includeSuperDSForAdmin
-      ? ["distributor", "super_ds", "seller", "user"]
-      : ["distributor", "seller", "user"]
+      ? ["distributor", "super_ds", "digital_marketing", "seller", "user"]
+      : ["distributor", "digital_marketing", "seller", "user"]
   }
   const controls = settings?.creationControls || {}
   const allowUser = controls.allowAnyUserCreateUser !== false && actorUser.canCreateUsers !== false
-  const allowDS = controls.allowAnyUserCreateDS !== false && actorUser.canCreateDS !== false
-
-  const allowed = []
-  if (actorUser.role === "distributor") allowed.push("distributor")
-  if (allowDS) allowed.push("seller")
-  if (allowUser) allowed.push("user")
-  return allowed
+  // Non-admin referral links & member creation are strictly limited to "user" role
+  return allowUser ? ["user"] : []
 }
 import { validateIdNumber, validateIndianPhone } from "./utils/idValidation.js"
 
@@ -817,6 +813,10 @@ app.get(
         query = {}
       }
 
+      if (req.user.role === "digital_marketing") {
+        return res.json([])
+      }
+
     /* ================= DISTRIBUTOR ================= */
   if (req.user.role === "distributor") {
     const distributor = await User.findById(req.user.id)
@@ -930,6 +930,11 @@ app.get("/products/public", async (req, res) => {
 
 app.post("/requests/create", protect, async (req, res) => {
   try {
+    if (req.user.role === "digital_marketing") {
+      return res.status(403).json({
+        message: "Digital Marketing account ko naye users/DS create karne ka access nahi hai — sirf assign/route kar sakte ho."
+      })
+    }
 
     /* ⭐ NEW PRODUCT FIELDS */
     const { type, name, email, phone, address, productIds, assignAllProducts, requestedForId, idType, idNumber, category } = req.body
@@ -1043,6 +1048,9 @@ app.get("/requests/referral-info", async (req, res) => {
     if (!referrer) {
       return res.status(404).json({ valid: false, message: "Referral link invalid hai ya user active nahi hai" })
     }
+    if (referrer.role === "digital_marketing") {
+      return res.status(403).json({ valid: false, message: "Digital Marketing ID se referral join nahi ho sakta — direct website Sign Up use karein" })
+    }
 
     const ppcSettings = await PPCSettings.getSettings()
     const allowedRoles = getAllowedCreationRoles(referrer, ppcSettings)
@@ -1082,6 +1090,9 @@ app.post("/requests/public-create", async (req, res) => {
 
     if (!referrer) {
       return res.status(404).json({ message: "Referral code invalid hai ya referrer active nahi hai" })
+    }
+    if (referrer.role === "digital_marketing") {
+      return res.status(403).json({ message: "Digital Marketing ID referral code valid nahi hai" })
     }
 
     // Role & Admin-control check
@@ -1164,11 +1175,86 @@ app.post("/requests/public-create", async (req, res) => {
 })
 
 /* =====================================================
-   INSTANT STORE CUSTOMER REGISTRATION (ALWAYS "user" ROLE UNDER CONSULTANT)
+/* =====================================================
+   HELPER: CONFIGURED EDUCA EMAIL DOMAIN + DIGITAL MARKETING STEM
 ===================================================== */
-app.post(["/store/instant-register-customer", "/api/store/instant-register-customer"], async (req, res) => {
+const getConfiguredEmailDomain = async () => {
   try {
-    const { ref, fullName, phone, address, idNumber, password } = req.body
+    const setting = await Settings.findOne({ key: "emailDomain" }).lean()
+    let domain = (setting?.value || "@educa.com").trim().toLowerCase()
+    if (!domain.startsWith("@")) domain = "@" + domain
+    return domain
+  } catch {
+    return "@educa.com"
+  }
+}
+
+let dmStemBootPromise = null
+const ensureDigitalMarketingStem = async () => {
+  const existing = await User.findOne({
+    role: "digital_marketing",
+    isDeleted: { $ne: true },
+    isBlocked: { $ne: true }
+  }).sort({ createdAt: 1 })
+  if (existing) return existing
+
+  if (!dmStemBootPromise) {
+    dmStemBootPromise = (async () => {
+      try {
+        const recheck = await User.findOne({
+          role: "digital_marketing",
+          isDeleted: { $ne: true },
+          isBlocked: { $ne: true }
+        }).sort({ createdAt: 1 })
+        if (recheck) return recheck
+
+        const admin = await User.findOne({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+        const domain = await getConfiguredEmailDomain()
+        const autoName = await generateUserId("digital_marketing", User)
+        const dmEmail = await ensureUniqueEmail(`digitalmarketing${domain}`)
+        const rawPass = process.env.DM_DEFAULT_PASSWORD || "dm@educa123"
+        const hashed = await bcrypt.hash(rawPass, 10)
+
+        const dmUser = await User.create({
+          name: autoName,
+          fullName: "Digital Marketing",
+          email: dmEmail,
+          password: hashed,
+          role: "digital_marketing",
+          parentId: admin ? admin._id : null,
+          canCreateUsers: false,
+          canCreateDS: false,
+          sales: 0,
+          teamSales: 0,
+        })
+
+        try {
+          await Promise.allSettled([
+            provisionMailbox({ identifier: dmUser.name, password: rawPass, passwordHash: hashed }),
+            provisionMailbox({ identifier: dmUser.email, password: rawPass, passwordHash: hashed }),
+          ])
+        } catch (mailErr) {
+          console.warn("DM mailbox provisioning notice:", mailErr.message)
+        }
+        console.log(`📣 Auto-created Digital Marketing stem: ${dmUser.name} (${dmUser.email})`)
+        return dmUser
+      } finally {
+        dmStemBootPromise = null
+      }
+    })()
+  }
+  return dmStemBootPromise
+}
+
+/* =====================================================
+   INSTANT STORE CUSTOMER / PUBLIC SELF-SIGNUP
+   - Always creates "user" Store + EDUCA Mail account
+   - With ?ref=<CODE>: joins directly under referrer
+   - Without ?ref: joins under Digital Marketing stem (DM001/US...)
+===================================================== */
+app.post(["/store/instant-register-customer", "/api/store/instant-register-customer", "/api/auth/signup"], async (req, res) => {
+  try {
+    const { ref, fullName, phone, email, emailUsername, address, idNumber, password } = req.body
 
     if (!fullName || !fullName.trim()) {
       return res.status(400).json({ success: false, message: "Kripya apna pura naam likhein" })
@@ -1185,22 +1271,27 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
     }
     const cleanPhone = phoneCheck.value
 
-    /* 2. Aadhar number validation */
-    const idCheck = validateIdNumber("aadhar", idNumber)
-    if (!idCheck.valid) {
-      return res.status(400).json({ success: false, message: idCheck.message })
-    }
-    const cleanAadhar = idCheck.value
+    /* 2. Aadhar number validation (OPTIONAL on public signup) */
+    let cleanAadhar = null
+    let resolvedIdType = null
+    if (idNumber && String(idNumber).trim()) {
+      const idCheck = validateIdNumber("aadhar", idNumber)
+      if (!idCheck.valid) {
+        return res.status(400).json({ success: false, message: idCheck.message })
+      }
+      cleanAadhar = idCheck.value
+      resolvedIdType = "aadhar"
 
-    /* 3. Duplicate checks for customer */
-    const existingAadhar = await User.findOne({ idNumber: cleanAadhar, role: "user", isDeleted: { $ne: true } })
-    if (existingAadhar) {
-      return res.status(409).json({
-        success: false,
-        message: `Is Aadhar number se pehle se Customer ID (${existingAadhar.name}) bani hui hai. Kripya apni ID se login karein.`
-      })
+      const existingAadhar = await User.findOne({ idNumber: cleanAadhar, role: "user", isDeleted: { $ne: true } })
+      if (existingAadhar) {
+        return res.status(409).json({
+          success: false,
+          message: `Is Aadhar number se pehle se Customer ID (${existingAadhar.name}) bani hui hai. Kripya apni ID se login karein.`
+        })
+      }
     }
 
+    /* 3. Duplicate phone check for customer */
     const existingPhone = await User.findOne({ phone: cleanPhone, role: "user", isDeleted: { $ne: true } })
     if (existingPhone) {
       return res.status(409).json({
@@ -1209,66 +1300,123 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
       })
     }
 
-    /* 4. Resolve Sponsor / Referrer */
+    /* 4. Email resolution (EDUCA Mail + Store Login) */
+    const domain = await getConfiguredEmailDomain()
+    const rawEmailInput = (emailUsername || email || "").trim().toLowerCase()
+    let generatedEmail
+    if (rawEmailInput) {
+      const localRaw = rawEmailInput.includes("@") ? rawEmailInput.split("@")[0] : rawEmailInput
+      const localClean = localRaw.replace(/[^a-z0-9._-]/g, "")
+      if (!localClean || localClean.length < 2) {
+        return res.status(400).json({
+          success: false,
+          message: "Kripya valid EDUCA Mail username likhein (kam se kam 2 letters/digits)"
+        })
+      }
+      const desiredEmail = `${localClean}${domain}`
+      const existingEmailUser = await User.findOne({ email: desiredEmail }).select("_id").lean()
+      if (existingEmailUser) {
+        return res.status(409).json({
+          success: false,
+          message: `Ye EDUCA Mail ID (${desiredEmail}) pehle se use me hai. Koi doosra username choose karein.`
+        })
+      }
+      generatedEmail = desiredEmail
+    } else {
+      const cleanNameSlug = fullName.trim().toLowerCase().replace(/[^a-z0-9]/g, "") || "user"
+      generatedEmail = await ensureUniqueEmail(`${cleanNameSlug}${domain}`)
+    }
+
+    /* 5. Resolve Sponsor / Referrer vs Digital Marketing Stem */
     let referrer = null
+    let stem = "digital_marketing"
     if (ref && String(ref).trim()) {
       const cleanRef = String(ref).trim()
-      referrer = await User.findOne({
+      const found = await User.findOne({
         name: { $regex: new RegExp(`^${cleanRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, "i") },
         isDeleted: { $ne: true },
         isBlocked: { $ne: true }
       })
+      if (found && !["admin", "digital_marketing"].includes(found.role)) {
+        referrer = found
+        stem = "referral"
+      }
     }
 
     if (!referrer) {
-      referrer = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+      referrer = await ensureDigitalMarketingStem()
+      stem = "digital_marketing"
     }
 
     const parentId = referrer ? referrer._id : null
     const parentName = referrer && referrer.role !== "admin" ? referrer.name : null
 
-    /* 5. Auto generate Customer ID: ALWAYS "user" role */
+    /* 6. Auto generate User ID: US under referrer or DM001/USxxx under Digital Marketing */
     const autoName = await generateUserId("user", User, parentName)
 
-    /* 6. Generate clean email based on customer fullName with auto uniqueness */
-    const cleanNameSlug = fullName.trim().toLowerCase().replace(/[^a-z0-9]/g, "") || "user"
-    const baseCandidate = `${cleanNameSlug}@educa.com`
-    const generatedEmail = await ensureUniqueEmail(baseCandidate)
+    /* 7. Assign all live active Store products so new user can immediately browse & shop */
+    const liveProducts = await Product.find({
+      isActive: { $ne: false },
+      vendorStatus: { $nin: ["pending_review", "rejected"] }
+    }).select("_id").lean()
+    const assignedProductIds = liveProducts.map(p => p._id)
 
-    /* 7. Hash Password */
-    const hashed = await bcrypt.hash(password.trim(), 10)
+    /* 8. Hash Password & Create User */
+    const rawPassword = password.trim()
+    const hashed = await bcrypt.hash(rawPassword, 10)
 
-    /* 8. Create User (Customer) */
     const newUser = await User.create({
       name: autoName,
       fullName: fullName.trim(),
       phone: cleanPhone,
       address: (address || "").trim(),
-      idType: "aadhar",
-      idNumber: cleanAadhar,
+      ...(resolvedIdType ? { idType: resolvedIdType, idNumber: cleanAadhar } : { idType: null, idNumber: null }),
       email: generatedEmail,
       password: hashed,
       role: "user", // ALWAYS "user"! Never seller, never distributor
       parentId: parentId,
+      assignedProducts: assignedProductIds,
       sales: 0,
       teamSales: 0
     })
 
-    /* 9. Auto-provision in EDUCA Mail Server */
+    /* 9. Auto-provision BOTH EDUCA Mail ID & System ID in EDUCA Mail Server */
+    let mailProvisioned = false
     try {
-      await provisionMailbox({ identifier: newUser.name, password: password.trim() })
-      console.log(`📧 EDUCA Mailbox provisioned for new customer: ${newUser.name}`)
+      await Promise.allSettled([
+        provisionMailbox({ identifier: newUser.email, password: rawPassword, passwordHash: hashed }),
+        provisionMailbox({ identifier: newUser.name, password: rawPassword, passwordHash: hashed }),
+      ])
+      mailProvisioned = true
+      console.log(`📧 EDUCA Mailbox provisioned for new user: ${newUser.email} & ${newUser.name}`)
     } catch (mailErr) {
       console.warn("Mailbox provisioning notice:", mailErr.message)
     }
 
-    /* 10. Generate token */
+    /* 10. Notify Sponsor or Digital Marketing stem */
+    if (referrer?._id) {
+      try {
+        await createNotif(
+          referrer._id,
+          "general",
+          stem === "digital_marketing"
+            ? `📣 Naya direct signup aaya: ${newUser.fullName} (${newUser.name} / ${newUser.email}). Route karne ke liye ready hai.`
+            : `🎉 Referral link se naya user ${newUser.fullName} (${newUser.name}) aapke niche join hua hai!`,
+          { senderName: newUser.fullName, senderRole: "user", targetPage: stem === "digital_marketing" ? "dm-router" : "my-network" }
+        )
+      } catch (ne) { console.warn("Signup notif err:", ne.message) }
+    }
+
+    /* 11. Generate token */
     const token = generateToken(newUser)
 
     res.json({
       success: true,
       token,
       role: newUser.role,
+      stem,
+      mailProvisioned,
+      referrer: referrer ? { id: String(referrer._id), name: referrer.name, fullName: referrer.fullName || referrer.name, role: referrer.role } : null,
       user: {
         id: String(newUser._id),
         _id: String(newUser._id),
@@ -1282,10 +1430,12 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
         role: newUser.role,
         parentId: newUser.parentId
       },
-      message: `🎉 Mubarak! Aapki Customer ID ${newUser.name} ban gayi hai!`
+      message: stem === "referral"
+        ? `🎉 Mubarak! Aapki EDUCA Store & Mail ID (${newUser.email} / ${newUser.name}) ${referrer.fullName || referrer.name} ke niche ban gayi hai!`
+        : `🎉 Mubarak! Aapki EDUCA Store & Mail ID (${newUser.email} / ${newUser.name}) ban gayi hai!`
     })
   } catch (err) {
-    console.error("Instant register error:", err)
+    console.error("Instant register / signup error:", err)
     res.status(500).json({ success: false, message: err.message })
   }
 })
@@ -1299,6 +1449,8 @@ app.get("/requests/all", protect, allowRoles("admin"), async (req, res) => {
     })
       .populate("requestedBy", "name email role")
       .populate("requestedForId", "name role")
+      .populate("pendingDistributorId", "name fullName role")
+      .populate("distributorDecisionBy", "name fullName role")
       .populate("qualifyingOrderId", "total items createdAt")
 
     res.json(requests)
@@ -1404,6 +1556,8 @@ app.get("/requests/pending", protect, allowRoles("admin"), async (req, res) => {
     })
       .populate("requestedBy", "name email role")
       .populate("requestedForId", "name role")
+      .populate("pendingDistributorId", "name fullName role")
+      .populate("distributorDecisionBy", "name fullName role")
       .populate("qualifyingOrderId", "total items createdAt")
 
     res.json(requests)
@@ -1790,10 +1944,13 @@ app.post(
           : []
       })
 
-      // ⭐ Auto-provision mailbox in EDUCA Mail Server for the new user (Distributor, Seller, or User)
+      // ⭐ Auto-provision mailbox in EDUCA Mail Server for both System ID & chosen email
       try {
-        await provisionMailbox({ identifier: newUser.name, password })
-        console.log(`📧 EDUCA Mailbox provisioned for: ${newUser.name}`)
+        await Promise.allSettled([
+          provisionMailbox({ identifier: newUser.name, password, passwordHash: hashed }),
+          newUser.email ? provisionMailbox({ identifier: newUser.email, password, passwordHash: hashed }) : Promise.resolve()
+        ])
+        console.log(`📧 EDUCA Mailbox provisioned for: ${newUser.name} (${newUser.email})`)
       } catch (mailErr) {
         console.warn("Mailbox provisioning notice:", mailErr.message)
       }
@@ -1827,7 +1984,7 @@ app.get(
     try {
 
       const users = await User.find({
-        role: { $in: ["seller", "super_ds", "distributor", "user"] }
+        role: { $in: ["seller", "super_ds", "distributor", "digital_marketing", "user"] }
       })
         .select(
           "name fullName email role phone address parentId isBlocked isDeleted blockedAt deletedAt createdAt " +
@@ -2251,6 +2408,182 @@ app.put(
 )
 
 /* =====================================================
+/* =====================================================
+   SHARED HELPER: RE-PARENT USER + REGENERATE ID + SYNC MAIL/ORDERS
+   Used by Admin (/admin/change-parent/:id) and Digital Marketing (/api/digital-marketing/*)
+===================================================== */
+const reassignUserParent = async ({ user, newParentId, actorRole = "admin", actorId = null }) => {
+  const ALLOWED_DM_TARGET_ROLES = ["distributor", "super_ds", "seller", "user"]
+
+  if (String(user._id) === String(newParentId)) {
+    const err = new Error("User cannot be own parent")
+    err.status = 400
+    throw err
+  }
+  if (actorRole === "digital_marketing") {
+    if (!newParentId) {
+      const err = new Error("Digital Marketing ko target sponsor (DS / Super DS / Distributor / User) select karna zaroori hai")
+      err.status = 400
+      throw err
+    }
+    if (String(user.parentId) !== String(actorId)) {
+      const err = new Error("Aap sirf apne Digital Marketing stem ke niche aaye users ko hi assign kar sakte ho")
+      err.status = 403
+      throw err
+    }
+    if (["admin", "digital_marketing"].includes(user.role)) {
+      const err = new Error("Is account role ko re-assign nahi kiya ja sakta")
+      err.status = 403
+      throw err
+    }
+  }
+
+  let newParentUser = null
+  if (newParentId) {
+    newParentUser = await User.findById(newParentId).select("name fullName role parentId assignedProducts isDeleted isBlocked")
+    if (!newParentUser || newParentUser.isDeleted) {
+      const err = new Error("Selected sponsor/parent not found")
+      err.status = 404
+      throw err
+    }
+    if (actorRole === "digital_marketing") {
+      if (newParentUser.isBlocked) {
+        const err = new Error("Blocked user ke niche assign nahi kar sakte")
+        err.status = 400
+        throw err
+      }
+      if (!ALLOWED_DM_TARGET_ROLES.includes(newParentUser.role)) {
+        const err = new Error(`Digital Marketing sirf ${ALLOWED_DM_TARGET_ROLES.join(", ")} ke niche hi route kar sakta hai`)
+        err.status = 403
+        throw err
+      }
+    }
+
+    // Prevent circular tree cycles (walk ancestors of newParentUser)
+    let cursor = newParentUser
+    const visited = new Set([String(newParentUser._id)])
+    while (cursor?.parentId) {
+      const pid = String(cursor.parentId)
+      if (pid === String(user._id)) {
+        const err = new Error("Cycle detected: target sponsor is under this user's own downline")
+        err.status = 400
+        throw err
+      }
+      if (visited.has(pid)) break
+      visited.add(pid)
+      cursor = await User.findById(pid).select("parentId").lean()
+    }
+  }
+
+  const oldName = user.name
+  user.parentId = newParentId || null
+
+  // Preserve/assign active Store products for routed customer if empty
+  if (user.role === "user" && (!user.assignedProducts || user.assignedProducts.length === 0)) {
+    if (newParentUser?.assignedProducts?.length) {
+      user.assignedProducts = newParentUser.assignedProducts
+    } else {
+      const liveProds = await Product.find({
+        isActive: { $ne: false },
+        vendorStatus: { $nin: ["pending_review", "rejected"] }
+      }).select("_id").lean()
+      user.assignedProducts = liveProds.map(p => p._id)
+    }
+  }
+
+  // Regenerate System ID under new parent
+  const parentName = newParentUser && newParentUser.role !== "admin" ? newParentUser.name : null
+  user.name = "__temp_rename__"
+  await user.save()
+
+  const newName = await generateUserId(user.role, User, parentName)
+  user.name = newName
+  await user.save()
+  console.log(`✅ Name changed: ${oldName} → ${newName}`)
+
+  // Sync new System ID to EDUCA Mail (keep existing password hash + email)
+  try {
+    await provisionMailbox({ identifier: newName, passwordHash: user.password })
+  } catch (mailErr) {
+    console.warn("Mailbox rename sync notice:", mailErr.message)
+  }
+
+  // Update pending orders' distributorId (and sellerId if user had orders placed while under DM)
+  try {
+    const walkUpRole = async (startId, targetRoles, stopRoles = ["admin"]) => {
+      let curId = startId
+      const seen = new Set()
+      while (curId && !seen.has(String(curId))) {
+        seen.add(String(curId))
+        const doc = await User.findById(curId).select("_id role parentId isDeleted").lean()
+        if (!doc || doc.isDeleted) return null
+        if (targetRoles.includes(doc.role)) return doc
+        if (stopRoles.includes(doc.role)) return null
+        curId = doc.parentId
+      }
+      return null
+    }
+
+    const newDistDoc = await walkUpRole(user._id, ["distributor"], ["admin"])
+    const newDistId = newDistDoc?._id || null
+    const newSellerDoc = user.role === "user"
+      ? await walkUpRole(user.parentId, ["seller", "super_ds"], ["admin", "distributor", "digital_marketing"])
+      : null
+
+    await Order.updateMany(
+      { sellerId: user._id, status: "pending" },
+      { $set: { distributorId: newDistId } }
+    )
+    if (user.role === "user") {
+      await Order.updateMany(
+        { userId: user._id, status: "pending" },
+        { $set: { distributorId: newDistId, sellerId: newSellerDoc?._id || newParentUser?._id || user._id } }
+      )
+    }
+  } catch (orderErr) {
+    console.error("Order update error:", orderErr.message)
+  }
+
+  // Notify new sponsor & assigned user when routed by Digital Marketing
+  if (actorRole === "digital_marketing" && newParentUser) {
+    try {
+      await Promise.allSettled([
+        createNotif(
+          newParentUser._id,
+          "general",
+          `📣 Digital Marketing ne naye user ${user.fullName || oldName} (${newName}) ko aapke niche assign kiya hai!`,
+          { senderName: "Digital Marketing", senderRole: "digital_marketing", targetPage: "my-network" }
+        ),
+        createNotif(
+          user._id,
+          "general",
+          `✅ Aapko ${newParentUser.fullName || newParentUser.name} (${newParentUser.name}) ke niche assign kar diya gaya hai. Nayi ID: ${newName}`,
+          { senderName: "Digital Marketing", senderRole: "digital_marketing", targetPage: "store" }
+        ),
+      ])
+    } catch (ne) { console.warn("DM route notif err:", ne.message) }
+  }
+
+  return {
+    oldName,
+    newName,
+    user: {
+      id: String(user._id),
+      _id: String(user._id),
+      name: user.name,
+      fullName: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      parentId: user.parentId,
+    },
+    newParent: newParentUser
+      ? { id: String(newParentUser._id), name: newParentUser.name, fullName: newParentUser.fullName || newParentUser.name, role: newParentUser.role }
+      : null
+  }
+}
+
+/* =====================================================
    ADMIN → CHANGE USER PARENT (RECONNECT)
    PUT /admin/change-parent/:id
 ===================================================== */
@@ -2272,76 +2605,177 @@ app.put(
       const user = await User.findById(id)
       if (!user) return res.status(404).json({ message: "User not found" })
 
-      if (String(id) === String(newParentId))
-        return res.status(400).json({ message: "User cannot be own parent" })
-
-      user.parentId = newParentId || null
-
-      // ⭐ Name update — generateUserId se fresh unique naam milega
-      try {
-        let parentName = null
-        if (newParentId) {
-          const newParentUser = await User.findById(newParentId).select("name role")
-          if (newParentUser && newParentUser.role !== "admin") {
-            parentName = newParentUser.name
-          }
-        }
-
-        // ⭐ generateUserId se unique naam generate karo
-        // Pehle current user ka naam temporarily hatao taaki uska apna number reuse na ho
-        const oldName = user.name
-        user.name = "__temp_rename__"
-        await user.save()
-
-        const newName = await generateUserId(user.role, User, parentName)
-        user.name = newName
-
-        console.log(`✅ Name changed: ${oldName} → ${newName}`)
-      } catch (nameErr) {
-        console.error("Name update error:", nameErr.message)
-      }
-
-      // ⭐ Final save with new name + parentId
-      await user.save()
-
-      // ⭐ Purane PENDING orders bhi new distributor ke paas bhejo
-      try {
-        const findNearestDist = async (userId) => {
-          if (!userId) return null
-          const p = await User.findById(userId).select("role parentId isDeleted")
-          if (!p || p.isDeleted) return null
-          if (p.role === "distributor") return p._id
-          if (p.role === "admin") return null
-          return findNearestDist(p.parentId)
-        }
-
-        const newDistId = await findNearestDist(user._id)
-
-        if (newDistId) {
-          const updated = await Order.updateMany(
-            { sellerId: user._id, status: "pending" },
-            { $set: { distributorId: newDistId } }
-          )
-          console.log("✅ Pending orders updated:", updated.modifiedCount)
-        }
-      } catch (orderErr) {
-        console.error("Order update error:", orderErr.message)
-      }
-
-      const newParent = newParentId
-        ? await User.findById(newParentId).select("name role")
-        : null
+      const result = await reassignUserParent({
+        user,
+        newParentId,
+        actorRole: "admin",
+        actorId: req.user.id,
+      })
 
       return res.json({
         success: true,
         message: "Parent updated",
-        newParent: newParent
-          ? { id: newParent._id, name: newParent.name, role: newParent.role }
-          : null
+        ...result
       })
     } catch (err) {
       console.error("Change parent error:", err)
-      return res.status(500).json({ message: err.message })
+      return res.status(err.status || 500).json({ message: err.message })
+    }
+  }
+)
+
+/* =====================================================
+   DIGITAL MARKETING STEM → QUEUE, TARGETS & QUICK ROUTE APIs
+   Only digital_marketing (or admin) can access; DM can ONLY route its stem users
+===================================================== */
+app.get(
+  "/api/digital-marketing/queue",
+  protect,
+  allowRoles("digital_marketing", "admin"),
+  async (req, res) => {
+    try {
+      let stemIds = [req.user.id]
+      if (req.user.role === "admin") {
+        const dmUsers = await User.find({ role: "digital_marketing", isDeleted: { $ne: true } })
+          .select("_id name fullName email")
+          .lean()
+        stemIds = dmUsers.map(u => u._id)
+        if (!stemIds.length) {
+          const dmStem = await ensureDigitalMarketingStem()
+          stemIds = dmStem ? [dmStem._id] : []
+        }
+      }
+
+      const queue = await User.find({
+        parentId: { $in: stemIds },
+        isDeleted: { $ne: true },
+        role: { $nin: ["admin", "digital_marketing"] }
+      })
+        .select("name fullName email phone address role parentId createdAt isBlocked")
+        .populate("parentId", "name fullName role")
+        .sort({ createdAt: -1 })
+        .lean()
+
+      return res.json({ success: true, queue, count: queue.length })
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message })
+    }
+  }
+)
+
+app.get(
+  "/api/digital-marketing/targets",
+  protect,
+  allowRoles("digital_marketing", "admin"),
+  async (req, res) => {
+    try {
+      const dmStems = await User.find({ role: "digital_marketing", isDeleted: { $ne: true } })
+        .select("_id").lean()
+      const dmStemSet = new Set(dmStems.map(s => String(s._id)))
+
+      const allTargets = await User.find({
+        role: { $in: ["distributor", "super_ds", "seller", "user"] },
+        isDeleted: { $ne: true },
+        isBlocked: { $ne: true }
+      })
+        .select("_id name fullName email phone role parentId")
+        .sort({ role: 1, name: 1 })
+        .lean()
+
+      const targets = allTargets.filter(u => !dmStemSet.has(String(u.parentId)))
+      return res.json({ success: true, targets })
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message })
+    }
+  }
+)
+
+app.put(
+  "/api/digital-marketing/route-user/:id",
+  protect,
+  allowRoles("digital_marketing", "admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params
+      const { newParentId } = req.body
+
+      if (!mongoose.Types.ObjectId.isValid(id))
+        return res.status(400).json({ success: false, message: "Invalid user id" })
+      if (!newParentId || !mongoose.Types.ObjectId.isValid(newParentId))
+        return res.status(400).json({ success: false, message: "Valid target sponsor ID (newParentId) required" })
+
+      const user = await User.findById(id)
+      if (!user || user.isDeleted) return res.status(404).json({ success: false, message: "User not found" })
+
+      const result = await reassignUserParent({
+        user,
+        newParentId,
+        actorRole: req.user.role,
+        actorId: req.user.id,
+      })
+
+      return res.json({
+        success: true,
+        message: `✅ ${result.oldName} → ${result.newName} (${result.newParent?.name}) ke niche assign ho gaya!`,
+        ...result
+      })
+    } catch (err) {
+      console.error("DM route-user error:", err)
+      return res.status(err.status || 500).json({ success: false, message: err.message })
+    }
+  }
+)
+
+app.post(
+  "/api/digital-marketing/route-bulk",
+  protect,
+  allowRoles("digital_marketing", "admin"),
+  async (req, res) => {
+    try {
+      const { userIds, newParentId } = req.body
+      if (!Array.isArray(userIds) || userIds.length === 0) {
+        return res.status(400).json({ success: false, message: "Kam se kam ek user select karein" })
+      }
+      if (!newParentId || !mongoose.Types.ObjectId.isValid(newParentId)) {
+        return res.status(400).json({ success: false, message: "Valid target sponsor select karein" })
+      }
+
+      const results = []
+      const errors = []
+      for (const uid of userIds) {
+        if (!mongoose.Types.ObjectId.isValid(uid)) {
+          errors.push({ id: uid, message: "Invalid user id" })
+          continue
+        }
+        try {
+          const user = await User.findById(uid)
+          if (!user || user.isDeleted) {
+            errors.push({ id: uid, message: "User not found" })
+            continue
+          }
+          const r = await reassignUserParent({
+            user,
+            newParentId,
+            actorRole: req.user.role,
+            actorId: req.user.id,
+          })
+          results.push(r)
+        } catch (e) {
+          errors.push({ id: uid, message: e.message })
+        }
+      }
+
+      return res.json({
+        success: results.length > 0,
+        routedCount: results.length,
+        failedCount: errors.length,
+        results,
+        errors,
+        message: `✅ ${results.length} user(s) assign ho gaye${errors.length ? ` (${errors.length} failed)` : ""}`
+      })
+    } catch (err) {
+      console.error("DM bulk route error:", err)
+      return res.status(500).json({ success: false, message: err.message })
     }
   }
 )
@@ -2521,11 +2955,17 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
       await applyRankTransition(targetUser, effectiveRole, { isDowngrade: false })
 
       request.status = "approved"
+      request.approvalStage = "approved"
       request.approvedAt = new Date()
       request.createdUserId = targetUser._id
       request.createdUserName = targetUser.name
       request.createdUserEmail = targetUser.email
       await request.save()
+
+      await UserRequest.updateMany(
+        { requestedBy: targetUser._id, type: "rank_upgrade", status: "rejected", cooldownUntil: { $gt: new Date() } },
+        { $set: { cooldownUntil: null } }
+      )
 
       const rankDisplay = effectiveRole === "user" ? "User (Customer)" : effectiveRole === "seller" ? "Direct Seller (DS)" : effectiveRole === "super_ds" ? "Super DS" : "Distributor"
       try {
@@ -2554,6 +2994,7 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
       await targetUser.save()
 
       request.status = "approved"
+      request.approvalStage = "approved"
       request.approvedAt = new Date()
       request.createdUserId = targetUser._id
       request.createdUserName = targetUser.name
@@ -2702,7 +3143,7 @@ app.post("/requests/reject/:id", protect, allowRoles("admin"), async (req, res) 
 
     const request = await UserRequest.findOneAndUpdate(
       { _id: req.params.id, status: "pending" },
-      { $set: { status: "rejected", rejectedAt: new Date() } },
+      { $set: { status: "rejected", approvalStage: "rejected", rejectedAt: new Date() } },
       { new: true }
     )
 
@@ -2710,6 +3151,25 @@ app.post("/requests/reject/:id", protect, allowRoles("admin"), async (req, res) 
       const existing = await UserRequest.findById(req.params.id).select("status").lean()
       if (!existing) return res.status(404).json({ message: "Request not found" })
       return res.status(400).json({ message: `Already ${existing.status}` })
+    }
+
+    if (request.type === "rank_upgrade") {
+      const settings = await PPCSettings.getSettings()
+      const cooldownDays = Math.max(1, Number(settings?.rankRules?.rankCooldownDays ?? 7))
+      const cooldownUntil = new Date(Date.now() + cooldownDays * 24 * 60 * 60 * 1000)
+      request.cooldownUntil = cooldownUntil
+      if (req.body?.reason) request.adminNote = String(req.body.reason).trim()
+      await request.save()
+
+      try {
+        await createNotif(
+          request.requestedBy,
+          "rejected",
+          `❌ Admin ne aapki rank upgrade request reject kar di hai. Ab aap ${cooldownDays} din baad (${cooldownUntil.toLocaleDateString("en-IN")}) dobara request bhej sakte hain.`,
+          { senderName: "Admin", senderRole: "admin", targetPage: "ppc-wallet" }
+        )
+      } catch (ne) { console.error("Notif error:", ne.message) }
+      return res.json({ success: true, cooldownDays, cooldownUntil })
     }
 
     // 🔔 Notification — requester + requestedFor ko batao
@@ -2770,7 +3230,7 @@ app.get(
 app.get(
   "/users/tree",
   protect,
-  allowRoles("admin","distributor","seller","user"),
+  allowRoles("admin","distributor","super_ds","seller","user"),
   async (req, res) => {
 
     try {

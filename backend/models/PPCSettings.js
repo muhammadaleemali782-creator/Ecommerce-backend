@@ -9,23 +9,29 @@ const ppcSettingsSchema = new mongoose.Schema(
       min: 0
     },
     
+    // ⭐ Equal 3-way split mode (1/3 Closest Super DS, 1/3 2nd Super DS, 1/3 Distributor; unclaimed → Company Account)
+    equalThreeWaySplit: {
+      type: Boolean,
+      default: true
+    },
+
     // ⭐ Distribution Percentages
     distributionRates: {
       direct: {
         type: Number,
-        default: 50,  // 50% for direct seller
+        default: 33.34,
         min: 0,
         max: 100
       },
       parent: {
         type: Number,
-        default: 25,  // 25% for parent
+        default: 33.33,
         min: 0,
         max: 100
       },
       distributor: {
         type: Number,
-        default: 25,  // 25% for distributor
+        default: 33.33,
         min: 0,
         max: 100
       }
@@ -211,7 +217,8 @@ const ppcSettingsSchema = new mongoose.Schema(
       weeklyMaintainSuperDSPPC: { type: Number, default: 50, min: 0 },
       weeklyMaintainDistributorPPC: { type: Number, default: 500, min: 0 },
       reUpgradeSuperDSPPC: { type: Number, default: 150, min: 0 },
-      reUpgradeDistributorPPC: { type: Number, default: 1500, min: 0 }
+      reUpgradeDistributorPPC: { type: Number, default: 1500, min: 0 },
+      rankCooldownDays: { type: Number, default: 7, min: 1 }
     },
 
     // ⭐ ADMIN PERMISSION OVERRIDES (Account Creation & Vendor System)
@@ -241,7 +248,8 @@ ppcSettingsSchema.statics.getSettings = async function () {
   if (!settings) {
     settings = await this.create({
       basePPCValue: 40,
-      distributionRates: { direct: 50, parent: 25, distributor: 25 },
+      equalThreeWaySplit: true,
+      distributionRates: { direct: 33.34, parent: 33.33, distributor: 33.33 },
       minimumWithdrawal: 1,
       levelUpThresholds: { level1: 100, level2: 500, level3: 1000, level4: 5000 },
       levelNames: {

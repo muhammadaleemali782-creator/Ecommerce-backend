@@ -54,10 +54,31 @@ export const generateUserId = async (role, UserModel, parentName = null) => {
 
   /* ── Role prefix ── */
   let prefix = ""
+  if (role === "digital_marketing") prefix = "DM"
   if (role === "distributor") prefix = "DB"
   if (role === "seller" || role === "super_ds") prefix = "DS"
   if (role === "user")        prefix = "US"
   if (!prefix) throw new Error(`Unknown role: ${role}`)
+
+  /* =========================================
+     DIGITAL MARKETING — global DM counter
+     DM001, DM002, ...
+  ========================================= */
+  if (role === "digital_marketing") {
+    return withScopeLock("DM:global", async () => {
+      const existing = await UserModel.find({
+        name: { $regex: /^DM\d+$/ }
+      }).select("name").lean()
+
+      const usedNums = new Set()
+      existing.forEach(u => {
+        const num = parseInt(u.name.replace("DM", ""), 10)
+        if (!isNaN(num)) usedNums.add(num)
+      })
+
+      return reserveNext("DM", usedNums, n => `DM${String(n).padStart(3, "0")}`)
+    })
+  }
 
   /* =========================================
      DISTRIBUTOR — sirf global DB counter

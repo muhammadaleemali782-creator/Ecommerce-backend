@@ -109,7 +109,7 @@ router.post("/request", auth, allowRoles("distributor", "super_ds", "seller", "u
         if (ppcOnly.length > 0) {
           const totalPPC    = ppcOnly.reduce((s, c) => s + (c.ppcCount || 0), 0)
           const weightedPct = ppcOnly.reduce((s, c) => s + (c.percentageShare || 50) * (c.ppcCount || 0), 0)
-          percentage = totalPPC > 0 ? Math.round(weightedPct / totalPPC) : 50
+          percentage = totalPPC > 0 ? Math.round((weightedPct / totalPPC) * 100) / 100 : 50
         }
       } catch (e) {
         console.error("Commission lookup error:", e.message)

@@ -110,10 +110,24 @@ export const getWeeklyAchievedPPC = async (user, windowStart, windowEnd, product
   return Math.round(Math.max(commPPC, ownOrderPPC) * 100) / 100
 }
 
+/* ── Walk up parent chain to find nearest active Distributor (stops at admin) ── */
+export const findNearestDistributor = async (startParentId, visited = new Set()) => {
+  let curId = startParentId
+  while (curId && !visited.has(String(curId))) {
+    visited.add(String(curId))
+    const p = await User.findById(curId).select("_id name fullName role parentId isDeleted isBlocked").lean()
+    if (!p || p.isDeleted) return null
+    if (p.role === "admin") return null
+    if (p.role === "distributor") return p.isBlocked ? null : p
+    curId = p.parentId
+  }
+  return null
+}
+
 /* ── Build complete rank, upgrade & weekly maintenance status for a user ── */
 export const getRankStatus = async (userId) => {
   const user = await User.findById(userId).select(
-    "_id name fullName role rankLocked rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS"
+    "_id name fullName role parentId rankLocked rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS"
   )
   if (!user) throw new Error("User not found")
   const rankLocked = Boolean(user.rankLocked)
@@ -155,16 +169,32 @@ export const getRankStatus = async (userId) => {
     }
   }
 
-  const eligibleForUpgrade = Boolean(!rankLocked && nextRole && (requiredOrderPPC === 0 || qualifyingOrderId))
-
   const pendingRequest = nextRole
     ? await UserRequest.findOne({
         requestedBy: user._id,
         type: "rank_upgrade",
         targetRole: nextRole,
         status: "pending",
-      }).select("_id status targetRole qualifyingPPC createdAt").lean()
+      }).select("_id status approvalStage pendingDistributorId distributorApprovedAt targetRole qualifyingPPC createdAt").lean()
     : null
+
+  const now = new Date()
+  const activeCooldownReq = nextRole
+    ? await UserRequest.findOne({
+        requestedBy: user._id,
+        type: "rank_upgrade",
+        status: "rejected",
+        cooldownUntil: { $gt: now },
+      }).select("_id targetRole rejectedAt cooldownUntil adminNote").sort({ cooldownUntil: -1 }).lean()
+    : null
+
+  const inCooldown = Boolean(activeCooldownReq?.cooldownUntil && new Date(activeCooldownReq.cooldownUntil) > now)
+  const cooldownDaysLeft = inCooldown
+    ? Math.max(1, Math.ceil((new Date(activeCooldownReq.cooldownUntil).getTime() - now.getTime()) / (24 * 60 * 60 * 1000)))
+    : 0
+
+  const eligibleForUpgrade = Boolean(!rankLocked && !inCooldown && nextRole && (requiredOrderPPC === 0 || qualifyingOrderId))
+  const nearestDist = (nextRole && user.parentId) ? await findNearestDistributor(user.parentId) : null
 
   // Weekly maintenance status for super_ds and distributor
   let weeklyMaintenance = null
@@ -205,6 +235,13 @@ export const getRankStatus = async (userId) => {
     bestOrderPPC: qualifyingOrderId ? qualifyingOrderPPC : bestOrderPPC,
     eligibleForUpgrade,
     pendingRequest,
+    inCooldown,
+    cooldownUntil: activeCooldownReq?.cooldownUntil || null,
+    cooldownDaysLeft,
+    cooldownReason: activeCooldownReq?.adminNote || "",
+    rankCooldownDays: Number(rules.rankCooldownDays ?? 7),
+    requiresDistributorApproval: Boolean(nearestDist),
+    nearestDistributor: nearestDist ? { _id: nearestDist._id, name: nearestDist.name, fullName: nearestDist.fullName } : null,
     wasDowngradedFromDistributor: Boolean(user.wasDowngradedFromDistributor),
     wasDowngradedFromSuperDS: Boolean(user.wasDowngradedFromSuperDS),
     downgradedAt: user.downgradedAt,
