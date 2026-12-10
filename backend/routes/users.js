@@ -6,6 +6,7 @@ import User from "../models/User.js"
 import Commission from "../commission/commission.model.js"
 import { provisionMailbox } from "../services/mailServerClient.js"
 import { logAudit, actorIdentity } from "../models/AuditLog.js"
+import { extractSecurityTelemetry, buildUserTelemetrySet } from "../utils/securityTelemetry.js"
 
 const router = express.Router()
 
@@ -63,6 +64,8 @@ router.post(
       }
 
       const hash = await bcrypt.hash(password, 10)
+      const { telemetry } = await extractSecurityTelemetry(req, { requireTerms: false })
+      const creatorActor = actorIdentity(req.user)
 
       const seller = await User.create({
         name: name.trim(),
@@ -73,6 +76,10 @@ router.post(
         password: hash,
         role: "seller",
         parentId: req.user.id,
+        createdById: creatorActor.actorId,
+        createdByName: creatorActor.actorName,
+        createdByRole: creatorActor.actorType,
+        ...(telemetry ? buildUserTelemetrySet(telemetry) : {}),
         coinBalance: 0,
         walletBalance: 0
       })
@@ -418,7 +425,9 @@ router.get("/my-downline", auth, async (req, res) => {
       const children = userMap.get(String(parentId)) || []
       const result = []
       for (const child of children) {
-        result.push({ ...child, level })
+        if (!["digital_marketing", "vendor", "admin", "semi_admin"].includes(child.role)) {
+          result.push({ ...child, level })
+        }
         result.push(...getDownline(child._id, level + 1))
       }
       return result

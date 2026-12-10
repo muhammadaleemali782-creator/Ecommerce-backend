@@ -265,7 +265,7 @@ export const applyRankTransition = async (user, targetRole, { isDowngrade = fals
     let parentName = null
     if (user.parentId) {
       const parent = await User.findById(user.parentId).select("name role").lean()
-      if (parent && parent.role !== "admin") parentName = parent.name
+      if (parent && !["admin", "semi_admin", "digital_marketing"].includes(parent.role)) parentName = parent.name
     }
     newName = await generateUserId(targetRole, User, parentName)
   }

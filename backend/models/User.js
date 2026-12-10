@@ -451,6 +451,37 @@ const userSchema = new mongoose.Schema(
       default: ""
     },
 
+    lastLocation: {
+      type: String,
+      default: ""
+    },
+
+    lastLocationMapUrl: {
+      type: String,
+      default: ""
+    },
+
+    termsAcceptedAt: {
+      type: Date,
+      default: null
+    },
+
+    createdById: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
+    },
+
+    createdByName: {
+      type: String,
+      default: ""
+    },
+
+    createdByRole: {
+      type: String,
+      default: ""
+    },
+
     isDormantLocked: {
       type: Boolean,
       default: false

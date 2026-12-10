@@ -13,6 +13,7 @@ import {
   findNearestDistributor,
 } from "../services/rankService.js"
 import { hasMatchingRoleId } from "../utils/generateUserId.js"
+import { extractSecurityTelemetry, buildUserTelemetrySet } from "../utils/securityTelemetry.js"
 
 const router = express.Router()
 
@@ -77,6 +78,16 @@ router.post("/request-upgrade", protect, async (req, res) => {
       })
     }
 
+    const { error: termsError, telemetry } = await extractSecurityTelemetry(req, { requireTerms: true })
+    if (termsError) {
+      return res.status(400).json({ success: false, message: termsError })
+    }
+
+    const telSet = buildUserTelemetrySet(telemetry)
+    if (Object.keys(telSet).length > 0) {
+      await User.findByIdAndUpdate(user._id, { $set: telSet })
+    }
+
     // Two-stage flow: if an active Distributor sits upline, Stage 1 = distributor_pending -> Stage 2 = admin_pending
     const nearestDist = user.parentId ? await findNearestDistributor(user.parentId) : null
     const approvalStage = nearestDist ? "distributor_pending" : "admin_pending"
@@ -95,6 +106,7 @@ router.post("/request-upgrade", protect, async (req, res) => {
       email: user.email || "",
       phone: user.phone || "",
       status: "pending",
+      securityTelemetry: telemetry,
     })
 
     try {
@@ -132,6 +144,14 @@ router.post("/request-upgrade", protect, async (req, res) => {
       amountPPC: Number(status.bestOrderPPC || 0),
       refModel: "UserRequest",
       refId: newReq._id,
+      meta: {
+        deviceModel: telemetry.deviceModel,
+        deviceLabel: telemetry.deviceLabel,
+        locationLabel: telemetry.locationLabel,
+        mapUrl: telemetry.mapUrl,
+        clientIP: telemetry.clientIP,
+        termsAcceptedAt: telemetry.termsAcceptedAt,
+      },
       before: { role: user.role, systemId: user.name },
       after: { requestedRole: status.nextRole, approvalStage },
     })

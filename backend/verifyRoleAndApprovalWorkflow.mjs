@@ -138,10 +138,22 @@ const run = async () => {
     })
     createdProductIds.push(dsOwnProd._id)
     const tokDs = sign(dsReal)
+    const testTelemetry = {
+      termsAccepted: true,
+      deviceModel: "Test Device X1",
+      platform: "Android 14",
+      browser: "Chrome",
+      locationLabel: "Prayagraj, Uttar Pradesh",
+      latitude: 25.4358,
+      longitude: 81.8463,
+      permissionStatus: "granted",
+    }
     const selfBuyRes = await reqJson(baseUrl, "POST", "/orders", tokDs, {
       customerName: "Self",
       phone: "9876543210",
       address: "Addr",
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
       items: [{ productId: dsOwnProd._id, qty: 1 }],
     })
     assert(selfBuyRes.status === 400, `Expected 400 on buying own vendor product, got ${selfBuyRes.status}`)
@@ -175,6 +187,8 @@ const run = async () => {
       customerName: "Test Buyer",
       phone: "9876543210",
       address: "Test Addr",
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
       items: [{ productId: prodCreated._id, qty: 2 }],
     })
     assert(placeRes.status === 200 && placeRes.data._id, `Order create failed: ${JSON.stringify(placeRes)}`)
@@ -229,6 +243,101 @@ const run = async () => {
     )
     assert(hist.summary?.semiAdminEvents >= 3, `Expected summary.semiAdminEvents >= 3, got ${hist.summary?.semiAdminEvents}`)
     console.log("   OK: Semi-Admin actions synced in Admin Audit History:", [...actionsSeen].join(", "))
+
+    console.log("7. Testing Digital Marketing Order Block, T&C Telemetry Capture & 1-Line User Journey...")
+    const noTermsOrder = await reqJson(baseUrl, "POST", "/orders", tokCust, {
+      customerName: "No Terms",
+      phone: "9876543210",
+      address: "Addr",
+      items: [],
+    })
+    assert(noTermsOrder.status === 400, `Expected 400 when T&C missing on order, got ${noTermsOrder.status}`)
+
+    const dmDoc = await User.create({
+      name: `DM99${ts % 1000}`,
+      fullName: "Test DM",
+      email: `test_dm_${ts}@test.local`,
+      password: "x",
+      role: "digital_marketing",
+    })
+    const dmChild = await User.create({
+      name: `US99${ts % 1000}`,
+      fullName: "Test DM Child",
+      email: `test_dmchild_${ts}@test.local`,
+      password: "x",
+      role: "user",
+      parentId: dmDoc._id,
+      createdById: dmDoc._id,
+      createdByName: dmDoc.name,
+      createdByRole: "digital_marketing",
+    })
+    createdUserIds.push(dmDoc._id, dmChild._id)
+
+    const dmSelfOrd = await reqJson(baseUrl, "POST", "/orders", sign(dmDoc), {
+      customerName: "DM Self",
+      phone: "9876543210",
+      address: "Addr",
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
+      items: [],
+    })
+    assert(dmSelfOrd.status === 403, `Expected 403 for DM POST /orders, got ${dmSelfOrd.status}`)
+
+    const onBehalfDm = await reqJson(baseUrl, "POST", "/orders", tokDs, {
+      customerName: "Bad Behalf",
+      phone: "9876543210",
+      address: "Addr",
+      onBehalfOfId: dmDoc._id,
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
+      items: [],
+    })
+    assert(onBehalfDm.status === 403, `Expected 403 for onBehalfOfId=DM, got ${onBehalfDm.status}`)
+
+    const dmChildOrd = await reqJson(baseUrl, "POST", "/orders", sign(dmChild), {
+      customerName: "DM Child Order",
+      phone: "9876543210",
+      address: "Prayagraj",
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
+      items: [{ productId: prodCreated._id, qty: 1 }],
+    })
+    assert(dmChildOrd.status === 200 && dmChildOrd.data._id, `DM Child order failed: ${JSON.stringify(dmChildOrd)}`)
+    createdOrderIds.push(dmChildOrd.data._id)
+    assert(
+      String(dmChildOrd.data.sellerId?._id || dmChildOrd.data.sellerId) !== String(dmDoc._id),
+      "Order sellerId MUST NOT fall back to Digital Marketing parent"
+    )
+    assert(
+      dmChildOrd.data.securityTelemetry?.deviceModel === "Test Device X1" &&
+      String(dmChildOrd.data.securityTelemetry?.mapUrl || "").includes("25.4358"),
+      "Order securityTelemetry (deviceModel + GPS mapUrl) was not persisted"
+    )
+
+    const updatedChildDoc = await User.findById(dmChild._id).select("lastActiveDevice lastLocation termsAcceptedAt").lean()
+    assert(
+      String(updatedChildDoc?.lastActiveDevice || "").includes("Test Device X1") &&
+      updatedChildDoc?.lastLocation === "Prayagraj, Uttar Pradesh" &&
+      Boolean(updatedChildDoc?.termsAcceptedAt),
+      "User device/location/T&C fields did not sync on order placement"
+    )
+
+    const changeToDm = await reqJson(baseUrl, "PUT", `/orders/change-seller/${dmChildOrd.data._id}`, tokAdmin, {
+      newSellerId: dmDoc._id,
+    })
+    assert(changeToDm.status === 400, `Expected 400 when assigning DM as order seller, got ${changeToDm.status}`)
+
+    const { buildUserJourney } = await mod("services/userJourneyService.js")
+    const journeyRes = await buildUserJourney(dmChild._id)
+    assert(
+      journeyRes &&
+      journeyRes.createdBy?.name === dmDoc.name &&
+      Array.isArray(journeyRes.journey) &&
+      journeyRes.journey.length >= 2 &&
+      journeyRes.journey.some(j => j.telemetry?.deviceModel === "Test Device X1"),
+      "User 1-line journey missing creator or telemetry"
+    )
+    console.log("   OK: Digital Marketing blocked everywhere, T&C telemetry captured, 1-line journey verified!")
 
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {

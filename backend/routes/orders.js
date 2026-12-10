@@ -15,10 +15,11 @@ import {
   notifyRejected,
 } from "../utils/notifHelper.js"
 import { logAudit } from "../models/AuditLog.js"
+import { isNonSellingRole, extractSecurityTelemetry, buildUserTelemetrySet } from "../utils/securityTelemetry.js"
 
 const router = express.Router()
 
-/* ── Helper: nearest distributor ── */
+/* helper: nearest distributor */
 const findDistributorId = async (userDoc) => {
   if (!userDoc) return null
   if (userDoc.role === "distributor") return userDoc._id
@@ -28,15 +29,14 @@ const findDistributorId = async (userDoc) => {
   return findDistributorId(parent)
 }
 
-/* ── Helper: tree mein upar walk karo jab tak DS (seller) ya Super DS na mile ── */
+/* helper: walk up tree to nearest DS (seller) or Super DS */
 const findNearestSeller = async (userId, visited = new Set()) => {
   if (!userId || visited.has(String(userId))) return null
   visited.add(String(userId))
   const user = await User.findById(userId).select("_id role parentId isDeleted")
   if (!user || user.isDeleted) return null
   if (user.role === "seller" || user.role === "super_ds") return user
-  if (user.role === "distributor" || user.role === "admin" || user.role === "digital_marketing") return null // stop
-  // user/other role → go up
+  if (isNonSellingRole(user.role)) return null
   return findNearestSeller(user.parentId, visited)
 }
 
@@ -76,9 +76,21 @@ router.post("/", protect, async (req, res) => {
       })
     }
 
-    const { onBehalfOfId: rawBehalfId, ...orderBody } = req.body
+    const { onBehalfOfId: rawBehalfId, securityTelemetry: _ignoredTel, termsAccepted: _ignoredTerms, termsAcceptedAt: _ignoredTermsAt, ...orderBody } = req.body
     let behalfUser = null
     if (rawBehalfId) behalfUser = await User.findById(rawBehalfId).select("name role")
+
+    if (behalfUser && isNonSellingRole(behalfUser.role)) {
+      return res.status(403).json({
+        msg: `"${behalfUser.role}" account ke liye order nahi lagaya ja sakta.`,
+        message: `"${behalfUser.role}" account ke liye order nahi lagaya ja sakta.`,
+      })
+    }
+
+    const { error: termsError, telemetry: orderTelemetry } = await extractSecurityTelemetry(req, { requireTerms: true })
+    if (termsError) {
+      return res.status(400).json({ msg: termsError, message: termsError })
+    }
 
     // ✅ BLOCK: Distributor apne liye order nahi laga sakta (bina selection ke)
     if (me.role === "distributor" && !behalfUser) {
@@ -100,11 +112,7 @@ router.post("/", protect, async (req, res) => {
     if (me.role === "user") {
       userId = me._id
       const nearestSeller = await findNearestSeller(me.parentId)
-      if (nearestSeller) {
-        sellerId = nearestSeller._id
-      } else {
-        sellerId = me.parentId || me._id
-      }
+      sellerId = nearestSeller ? nearestSeller._id : me._id
     } else if (behalfUser) {
       // ✅ FIX: Behalf order — sellerId aur userId behalfUser ke role se decide karo
       if (behalfUser.role === "user") {
@@ -113,7 +121,7 @@ router.post("/", protect, async (req, res) => {
         // behalfUser (user) ke upar wala nearest seller = sellerId
         const behalfUserFull = await User.findById(behalfUser._id).select("parentId")
         const nearestSeller = await findNearestSeller(behalfUserFull?.parentId)
-        sellerId = nearestSeller?._id || behalfUserFull?.parentId || behalfUser._id
+        sellerId = nearestSeller?._id || behalfUser._id
       } else if (behalfUser.role === "seller" || behalfUser.role === "super_ds") {
         // Distributor / Super DS ne SELLER ya Super DS ki taraf se order lagaya
         userId   = null          // koi user nahi — direct seller/super_ds order hai
@@ -214,7 +222,42 @@ router.post("/", protect, async (req, res) => {
       discountGivenById:   discountTotal > 0 ? me._id : null,
       discountGivenByRole: discountTotal > 0 ? me.role : "",
       total:         finalOrderTotal,
+      securityTelemetry: orderTelemetry,
     })
+
+    try {
+      const telSet = buildUserTelemetrySet(orderTelemetry)
+      if (Object.keys(telSet).length > 0) {
+        await User.findByIdAndUpdate(me._id, { $set: telSet })
+      }
+      await logAudit({
+        category: "order",
+        action: "order_placed",
+        summary: `Order #${String(order._id).slice(-6)} placed by ${me.fullName || me.name} (${me.name})${behalfUser ? ` for ${behalfUser.name}` : ""} - Rs.${finalOrderTotal.toLocaleString("en-IN")}`,
+        status: "info",
+        actorType: me.role,
+        actorId: me._id,
+        actorName: me.name,
+        targetUserId: behalfUser?._id || me._id,
+        targetUserName: behalfUser?.name || me.name,
+        amountRupees: finalOrderTotal,
+        refModel: "Order",
+        refId: order._id,
+        after: { status: "pending", total: finalOrderTotal },
+        meta: {
+          orderId: String(order._id),
+          deviceModel: orderTelemetry.deviceModel,
+          deviceLabel: orderTelemetry.deviceLabel,
+          locationLabel: orderTelemetry.locationLabel,
+          mapUrl: orderTelemetry.mapUrl,
+          clientIP: orderTelemetry.clientIP,
+          termsAcceptedAt: orderTelemetry.termsAcceptedAt,
+          onBehalfOfName: behalfUser?.name || "",
+        },
+      })
+    } catch (telErr) {
+      console.warn("Order telemetry/audit notice:", telErr.message)
+    }
 
     console.log("✅ ORDER CREATED:", order._id, "| dist:", nearestDistId)
 
@@ -466,6 +509,10 @@ router.put("/change-seller/:id", protect, allowRoles("admin"), async (req, res) 
 
     if (newSeller.isDeleted) {
       return res.status(400).json({ msg: "Yeh seller account deleted hai." })
+    }
+
+    if (isNonSellingRole(newSeller.role)) {
+      return res.status(400).json({ msg: `"${newSeller.role}" account ko order ka seller assign nahi kiya ja sakta.` })
     }
 
     const oldSellerId = order.sellerId

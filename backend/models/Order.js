@@ -79,6 +79,24 @@ const orderSchema = new mongoose.Schema(
     confirmedAt: { type: Date,                                       default: null },
     rejectedAt:  { type: Date,                                       default: null },
     rejectedBy:  { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+
+    securityTelemetry: {
+      clientIP:         { type: String, default: "" },
+      deviceModel:      { type: String, default: "" },
+      deviceLabel:      { type: String, default: "" },
+      platform:         { type: String, default: "" },
+      browser:          { type: String, default: "" },
+      screen:           { type: String, default: "" },
+      latitude:         { type: Number, default: null },
+      longitude:        { type: Number, default: null },
+      accuracy:         { type: Number, default: null },
+      locationLabel:    { type: String, default: "" },
+      mapUrl:           { type: String, default: "" },
+      permissionStatus: { type: String, default: "" },
+      termsAccepted:    { type: Boolean, default: false },
+      termsAcceptedAt:  { type: Date, default: null },
+      capturedAt:       { type: Date, default: null },
+    },
   },
   { timestamps: true }
 )

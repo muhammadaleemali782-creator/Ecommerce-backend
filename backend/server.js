@@ -13,6 +13,7 @@ import { RoyaltyDistribution } from "./models/RoyaltyPool.js"
 import { checkAndRunWeeklyRankMaintenance, applyRankTransition, getUpgradeRequirement, calculateOrderPPC } from "./services/rankService.js"
 import AuditLog, { logAudit, actorIdentity } from "./models/AuditLog.js"
 import { buildFullAuditHistory } from "./services/historyService.js"
+import { extractSecurityTelemetry, buildUserTelemetrySet, isNonSellingRole } from "./utils/securityTelemetry.js"
 
 // 💚 Server start hote hi ek baar check kar lo Firebase sahi se juda hai ya nahi
 // (asli push bhejne ke time bhi ye hi function call hota hai — yahan sirf status
@@ -462,28 +463,18 @@ app.post("/login", async (req, res) => {
     console.log("✅ LOGIN SUCCESS:", user.email)
     console.log("Must Change Password:", user.mustChangePassword)
 
-    // Reset failed counter & record client device info
-    const ua = req.headers["user-agent"] || ""
-    const clientIP = req.headers["x-forwarded-for"] || req.socket?.remoteAddress || ""
-    let deviceInfo = "Unknown Device"
-    if (/android/i.test(ua)) deviceInfo = "Android Phone"
-    else if (/iphone/i.test(ua)) deviceInfo = "Apple iPhone"
-    else if (/ipad/i.test(ua)) deviceInfo = "Apple iPad"
-    else if (/macintosh/i.test(ua)) deviceInfo = "Mac Computer"
-    else if (/windows/i.test(ua)) deviceInfo = "Windows PC"
-    else if (/linux/i.test(ua)) deviceInfo = "Linux System"
-
-    if (/chrome/i.test(ua)) deviceInfo += " (Chrome)"
-    else if (/safari/i.test(ua)) deviceInfo += " (Safari)"
-    else if (/firefox/i.test(ua)) deviceInfo += " (Firefox)"
-    else if (/edge/i.test(ua)) deviceInfo += " (Edge)"
+    // Reset failed counter & record client device/location info
+    const { telemetry: loginTelemetry } = await extractSecurityTelemetry(req, {
+      requireTerms: false,
+      ipGeoFallback: true,
+    })
 
     await User.findByIdAndUpdate(user._id, {
-      failedLoginAttempts: 0,
-      lockUntil: null,
-      lastLoginDate: new Date(),
-      lastActiveDevice: deviceInfo,
-      lastLoginIP: clientIP
+      $set: {
+        failedLoginAttempts: 0,
+        lockUntil: null,
+        ...buildUserTelemetrySet(loginTelemetry, { updateLoginDate: true }),
+      },
     })
 
     /* ✅ TEMP PASSWORD */
@@ -1005,6 +996,13 @@ app.post("/requests/create", protect, async (req, res) => {
       })
     }
 
+    const { error: reqTermsErr, telemetry: reqTelemetry } = await extractSecurityTelemetry(req, {
+      requireTerms: !["admin", "semi_admin"].includes(req.user.role),
+    })
+    if (reqTermsErr) {
+      return res.status(400).json({ message: reqTermsErr })
+    }
+
     const request = await UserRequest.create({
       requestedBy: req.user.id,
       requestedForId: requestedForId || null,   // ⭐ jiske liye request hai
@@ -1017,6 +1015,7 @@ app.post("/requests/create", protect, async (req, res) => {
       idNumber: cleanIdNumber,
       category: (category || "").trim(),
       status: "pending",
+      securityTelemetry: reqTelemetry,
 
       /* ⭐ NEW */
       assignedProducts: productIds
@@ -1156,6 +1155,11 @@ app.post("/requests/public-create", async (req, res) => {
       return res.status(409).json({ message: `Is ${idType.toUpperCase()} number se ${type} ke liye request pehle se pending hai` })
     }
 
+    const { error: pubTermsErr, telemetry: pubTelemetry } = await extractSecurityTelemetry(req, { requireTerms: true })
+    if (pubTermsErr) {
+      return res.status(400).json({ message: pubTermsErr })
+    }
+
     const request = await UserRequest.create({
       requestedBy: referrer._id,
       requestedForId: referrer._id, // Placed directly under referrer in hierarchy!
@@ -1169,8 +1173,36 @@ app.post("/requests/public-create", async (req, res) => {
       category: (req.body.category || "").trim(),
       status: "pending",
       source: "referral_link",
-      referralCode: referrer.name
+      referralCode: referrer.name,
+      securityTelemetry: pubTelemetry,
     })
+
+    try {
+      await logAudit({
+        category: "account",
+        action: "public_request_submitted",
+        summary: `${name.trim()} submitted ${type} referral request under ${referrer.name}`,
+        status: "info",
+        actorType: "user",
+        actorId: referrer._id,
+        actorName: name.trim(),
+        targetUserId: referrer._id,
+        targetUserName: referrer.name,
+        refModel: "UserRequest",
+        refId: request._id,
+        after: { role: type, referralCode: referrer.name },
+        meta: {
+          deviceModel: pubTelemetry.deviceModel,
+          deviceLabel: pubTelemetry.deviceLabel,
+          locationLabel: pubTelemetry.locationLabel,
+          mapUrl: pubTelemetry.mapUrl,
+          clientIP: pubTelemetry.clientIP,
+          termsAcceptedAt: pubTelemetry.termsAcceptedAt,
+        },
+      })
+    } catch (audErr) {
+      console.warn("Public request audit notice:", audErr.message)
+    }
 
     // Notify Admins
     try {
@@ -1350,6 +1382,14 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
       generatedEmail = await ensureUniqueEmail(`${cleanNameSlug}${domain}`)
     }
 
+    /* 4b. Security T&C + Phone Model + Live Location */
+    const { error: signupTermsError, telemetry: signupTelemetry } = await extractSecurityTelemetry(req, {
+      requireTerms: true,
+    })
+    if (signupTermsError) {
+      return res.status(400).json({ success: false, message: signupTermsError })
+    }
+
     /* 5. Resolve Sponsor / Referrer vs Digital Marketing Stem */
     let referrer = null
     let stem = "digital_marketing"
@@ -1372,9 +1412,12 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
     }
 
     const parentId = referrer ? referrer._id : null
-    const parentName = referrer && referrer.role !== "admin" ? referrer.name : null
+    const parentName =
+      referrer && !["admin", "semi_admin", "digital_marketing"].includes(referrer.role)
+        ? referrer.name
+        : null
 
-    /* 6. Auto generate User ID: US under referrer or DM001/USxxx under Digital Marketing */
+    /* 6. Auto generate User ID: US under referrer or USxxx under Digital Marketing */
     const autoName = await generateUserId("user", User, parentName)
 
     /* 7. Assign all live active Store products so new user can immediately browse & shop */
@@ -1398,9 +1441,41 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
       password: hashed,
       role: "user", // ALWAYS "user"! Never seller, never distributor
       parentId: parentId,
+      createdById: referrer?._id || null,
+      createdByName: stem === "referral" ? (referrer?.name || "Referral") : "Self Signup (DM Stem)",
+      createdByRole: stem === "referral" ? (referrer?.role || "member") : "digital_marketing",
+      ...buildUserTelemetrySet(signupTelemetry),
       assignedProducts: assignedProductIds,
       sales: 0,
       teamSales: 0
+    })
+
+    await logAudit({
+      category: "account",
+      action: "user_signup",
+      summary: `${newUser.fullName} (${newUser.name}) joined via ${stem === "referral" ? `Referral (${referrer?.name})` : "Direct Public Signup"}`,
+      status: "approved",
+      actorType: "user",
+      actorId: newUser._id,
+      actorName: newUser.name,
+      targetUserId: newUser._id,
+      targetUserName: newUser.name,
+      refModel: "User",
+      refId: newUser._id,
+      after: {
+        role: "user",
+        systemId: newUser.name,
+        parentName: referrer?.name || "None",
+        createdBy: stem === "referral" ? (referrer?.name || "Referral") : "Self Signup",
+      },
+      meta: {
+        deviceModel: signupTelemetry.deviceModel,
+        deviceLabel: signupTelemetry.deviceLabel,
+        locationLabel: signupTelemetry.locationLabel,
+        mapUrl: signupTelemetry.mapUrl,
+        clientIP: signupTelemetry.clientIP,
+        termsAcceptedAt: signupTelemetry.termsAcceptedAt,
+      },
     })
 
     /* 9. Auto-provision BOTH EDUCA Mail ID & System ID in EDUCA Mail Server */
@@ -1638,6 +1713,18 @@ app.get("/requests/full-history", protect, allowRoles("admin", "semi_admin"), as
     res.json({ success: true, ...data })
   } catch (err) {
     console.error("Full audit history error:", err)
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+app.get("/requests/user-journey/:userId", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
+  try {
+    const { buildUserJourney } = await import("./services/userJourneyService.js")
+    const data = await buildUserJourney(req.params.userId)
+    if (!data) return res.status(404).json({ success: false, message: "User not found" })
+    res.json({ success: true, ...data })
+  } catch (err) {
+    console.error("User journey error:", err)
     res.status(500).json({ success: false, message: err.message })
   }
 })
@@ -2035,6 +2122,14 @@ app.post(
       const resolvedPhone = phoneCheck.value
       const resolvedAddress = (address || "").trim()
       const resolvedCategory = (category || "").trim()
+      const isPrivCreator = ["admin", "semi_admin"].includes(req.user.role)
+      const { error: cuTermsErr, telemetry: cuTel } = await extractSecurityTelemetry(req, {
+        requireTerms: !isPrivCreator,
+      })
+      if (cuTermsErr) {
+        return res.status(400).json({ message: cuTermsErr })
+      }
+      const cuActor = actorIdentity(req.user)
 
       const newUser = await User.create({
         name: autoName,
@@ -2047,6 +2142,10 @@ app.post(
         role,
         isVendor: role === "vendor",
         parentId: actualParentId,
+        createdById: cuActor.actorId,
+        createdByName: cuActor.actorName,
+        createdByRole: cuActor.actorType,
+        ...(cuTel ? buildUserTelemetrySet(cuTel) : {}),
 
         // 🔥 FIX: convert string → ObjectId (UNTOUCHED)
         assignedProducts: assignedProducts
@@ -2119,7 +2218,9 @@ app.get(
       })
         .select(
           "name fullName email role phone address parentId isBlocked isDeleted blockedAt deletedAt createdAt " +
-          "isVendor canCreateUsers canCreateDS rankLocked drpWallet vendorWallet royaltyWallet rankUpdatedAt downgradedAt"
+          "isVendor canCreateUsers canCreateDS rankLocked drpWallet vendorWallet royaltyWallet rankUpdatedAt downgradedAt " +
+          "lastActiveDevice lastLoginIP lastLocation lastLocationMapUrl lastLoginDate termsAcceptedAt " +
+          "createdById createdByName createdByRole"
         )
         .sort({ createdAt: -1 })
         .lean()
@@ -2797,7 +2898,15 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
     if (user.role === "user") {
       await Order.updateMany(
         { userId: user._id, status: "pending" },
-        { $set: { distributorId: newDistId, sellerId: newSellerDoc?._id || newParentUser?._id || user._id } }
+        {
+          $set: {
+            distributorId: newDistId,
+            sellerId:
+              newSellerDoc?._id ||
+              (!isNonSellingRole(newParentUser?.role) ? newParentUser?._id : null) ||
+              user._id,
+          },
+        }
       )
     }
   } catch (orderErr) {
@@ -3447,7 +3556,11 @@ else if (request.assignAllProducts) {
       address: request.address || "",
       idType: request.idType || "",
       idNumber: request.idNumber || null,
-      category: request.category || ""
+      category: request.category || "",
+      createdById: request.requestedBy || actor.actorId,
+      createdByName: request.referralCode ? `${request.referralCode} (Approved by ${actor.actorName})` : actor.actorName,
+      createdByRole: request.referralCode ? "referral_link" : actor.actorType,
+      ...(request.securityTelemetry ? buildUserTelemetrySet(request.securityTelemetry) : {}),
     })
 
     request.status           = "approved"
