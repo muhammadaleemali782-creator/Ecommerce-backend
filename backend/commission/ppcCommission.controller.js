@@ -4,6 +4,7 @@ import Product from "../models/Product.js"
 import PPCSettings from "../models/PPCSettings.js"
 import { RoyaltyPool } from "../models/RoyaltyPool.js"
 import { notifyLevelUp } from "../utils/notifHelper.js"
+import { logAudit } from "../models/AuditLog.js"
 
 /*
   ═══════════════════════════════════════════════════════════
@@ -77,7 +78,7 @@ const saveCommission = async ({
   }
 
   try {
-    await Commission.create({
+    const createdComm = await Commission.create({
       commissionType,
       fromUser, toUser, orderId,
       ppcCount, ppcBaseRate,
@@ -88,6 +89,21 @@ const saveCommission = async ({
       walletType,
       isUserOrder,
       chainInfo,
+    })
+    await logAudit({
+      category: "money",
+      action: `commission_${commissionType || "ppc"}`,
+      summary: `${commissionType === "company_ppc" ? `Company (${positionType})` : commissionType === "drp" ? "DRP Cash" : commissionType === "vendor" ? "Vendor Payout" : `PPC (${positionType})`} -> ${recipient.name} (Order #${orderId ? String(orderId).slice(-6) : "N/A"})`,
+      status: "approved",
+      actorType: "system",
+      actorName: "Commission Engine",
+      targetUserId: recipient._id,
+      targetUserName: recipient.name,
+      amountRupees: Number(rupeeValue || 0),
+      amountPPC: Number(ppcCount || 0),
+      refModel: "Commission",
+      refId: createdComm._id,
+      meta: { walletType, percentageShare, orderId: orderId ? String(orderId) : null },
     })
     return true
   } catch (err) {

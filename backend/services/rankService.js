@@ -7,6 +7,7 @@ import UserRequest from "../models/UserRequest.js"
 import { createNotif } from "../utils/notifHelper.js"
 import { generateUserId, hasMatchingRoleId } from "../utils/generateUserId.js"
 import { provisionMailbox } from "./mailServerClient.js"
+import { logAudit } from "../models/AuditLog.js"
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -25,7 +26,7 @@ const RANK_LABELS = {
 }
 
 /* ── Load productId -> ppcReward map once ── */
-const buildProductPPCMap = async () => {
+export const buildProductPPCMap = async () => {
   const products = await Product.find({}).select("_id ppcReward").lean()
   return new Map(products.map(p => [String(p._id), Number(p.ppcReward ?? 1)]))
 }
@@ -363,6 +364,21 @@ export const checkAndRunWeeklyRankMaintenance = async ({ force = false } = {}) =
       await applyRankTransition(user, newRole, { isDowngrade: true })
       demoted++
       details.push({ name: user.name, action: "demoted", from: prevRole, to: newRole, achievedPPC, requiredPPC })
+      await logAudit({
+        category: "rank",
+        action: "weekly_demotion",
+        summary: `Weekly Target Missed (${achievedPPC}/${requiredPPC} PPC): ${user.fullName || user.name} (${user.name}) demoted ${prevRole} -> ${newRole}`,
+        status: "info",
+        actorType: "system",
+        actorName: "Weekly Maintenance",
+        targetUserId: user._id,
+        targetUserName: user.name,
+        amountPPC: achievedPPC,
+        refModel: "User",
+        refId: user._id,
+        before: { role: prevRole },
+        after: { role: newRole, systemId: user.name, reUpgradeReq },
+      })
 
       try {
         await createNotif(

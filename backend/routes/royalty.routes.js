@@ -5,6 +5,7 @@ import { RoyaltyPool, RoyaltyDistribution } from "../models/RoyaltyPool.js"
 import User from "../models/User.js"
 import PPCSettings from "../models/PPCSettings.js"
 import Commission from "../commission/commission.model.js"
+import { logAudit } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -297,6 +298,16 @@ router.post("/reset", protect, allowRoles("admin"), async (req, res) => {
     const clearHistory = req.body?.clearHistory !== false
     const resetWallets = Boolean(req.body?.resetWallets)
     const result = await resetRoyaltyState({ clearHistory, resetWallets })
+    await logAudit({
+      category: "system",
+      action: "royalty_reset",
+      summary: `Admin reset Royalty Pool (${result.deletedHistoryCount} distributions cleared${result.walletsReset ? ", wallets reset" : ""})`,
+      status: "info",
+      actorType: "admin",
+      actorId: req.user.id,
+      actorName: req.user.name || "Admin",
+      meta: result,
+    })
     res.json({
       success: true,
       ...result,

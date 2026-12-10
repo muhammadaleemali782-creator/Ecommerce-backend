@@ -5,6 +5,7 @@ import allowRoles from "../middleware/allowRoles.js"
 import User from "../models/User.js"
 import Commission from "../commission/commission.model.js"
 import { provisionMailbox } from "../services/mailServerClient.js"
+import { logAudit } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -37,7 +38,7 @@ CREATE SELLER / DISTRIBUTOR BY PARENT
 router.post(
   "/create-seller",
   auth,
-  allowRoles("admin", "distributor"),
+  allowRoles("admin"),
   async (req, res) => {
     try {
       console.log("👤 Create seller by:", req.user?.id)
@@ -88,6 +89,21 @@ router.post(
       }
 
       console.log("✅ Seller created:", seller.email)
+
+      await logAudit({
+        category: "account",
+        action: "seller_created_by_admin",
+        summary: `Admin directly created DS (${seller.fullName || seller.name} / ${seller.name})`,
+        status: "approved",
+        actorType: "admin",
+        actorId: req.user.id,
+        actorName: req.user.name || "Admin",
+        targetUserId: seller._id,
+        targetUserName: seller.name,
+        refModel: "User",
+        refId: seller._id,
+        after: { role: "seller", systemId: seller.name },
+      })
 
       res.status(201).json({
         success: true,

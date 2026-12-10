@@ -7,6 +7,7 @@ import WithdrawalRequest from "../models/WithdrawalRequest.js"
 import PPCSettings from "../models/PPCSettings.js"
 import User from "../models/User.js"
 import Commission from "../commission/commission.model.js"
+import { logAudit } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -425,6 +426,23 @@ router.post("/admin/approve/:id", auth, allowRoles("admin"), async (req, res) =>
       }
     } catch (_) {}
     
+    await logAudit({
+      category: "money",
+      action: "withdrawal_approved",
+      summary: `Withdrawal approved (${request.walletType}) for ${user.fullName || user.name} (${user.name}) - Rs.${Number(rupeesPaid || 0).toFixed(2)} [UTR: ${finalUtr}]`,
+      status: "approved",
+      actorType: "admin",
+      actorId: req.user.id,
+      actorName: req.user.name || "Admin",
+      targetUserId: user._id,
+      targetUserName: user.name,
+      amountRupees: Number(rupeesPaid || 0),
+      amountPPC: CASH_WALLETS.includes(request.walletType) ? 0 : Number(request.amount || 0),
+      refModel: "WithdrawalRequest",
+      refId: request._id,
+      meta: { walletType: request.walletType, utrNumber: finalUtr },
+    })
+
     res.json({ 
       success: true, 
       message: "Withdrawal approved successfully",

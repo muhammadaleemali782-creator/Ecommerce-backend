@@ -14,6 +14,7 @@ import {
   notifyConfirmed,
   notifyRejected,
 } from "../utils/notifHelper.js"
+import { logAudit } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -340,6 +341,21 @@ router.put("/admin-approve/:id", protect, allowRoles("admin"), async (req, res) 
     try {
       await notifyConfirmed({ order })
     } catch (ne) { console.error("Notif error:", ne.message) }
+
+    await logAudit({
+      category: "order",
+      action: "order_confirmed",
+      summary: `Admin confirmed Order #${String(order._id).slice(-6)} (Seller: ${order.sellerId?.name || "-"}) - Rs.${Number(order.total || 0).toLocaleString("en-IN")}`,
+      status: "approved",
+      actorType: "admin",
+      actorId: req.user.id,
+      actorName: req.user.name || "Admin",
+      targetUserId: order.sellerId?._id || order.userId || null,
+      targetUserName: order.sellerId?.name || "",
+      amountRupees: Number(order.total || 0),
+      refModel: "Order",
+      refId: order._id,
+    })
 
     console.log("✅ ADMIN FINAL APPROVED:", order._id, "| PPC distributed")
     res.json({ success: true, order, message: "✅ Final confirm — PPC distribute ho gayi, Sales update ho gayi" })

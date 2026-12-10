@@ -4,6 +4,7 @@ import allowRoles from "../middleware/allowRoles.js"
 import User from "../models/User.js"
 import UserRequest from "../models/UserRequest.js"
 import PPCSettings from "../models/PPCSettings.js"
+import { logAudit } from "../models/AuditLog.js"
 import { notifyNewUserRequest, createNotif } from "../utils/notifHelper.js"
 import {
   getRankStatus,
@@ -117,6 +118,23 @@ router.post("/request-upgrade", protect, async (req, res) => {
     } catch (ne) {
       console.warn("Rank upgrade notif error:", ne.message)
     }
+
+    await logAudit({
+      category: "rank",
+      action: "rank_requested",
+      summary: `${user.fullName || user.name} (${user.name}) ne ${status.nextRole} ke liye upgrade request bheji (${status.bestOrderPPC || 0} PPC order)`,
+      status: "info",
+      actorType: user.role,
+      actorId: user._id,
+      actorName: user.name,
+      targetUserId: user._id,
+      targetUserName: user.name,
+      amountPPC: Number(status.bestOrderPPC || 0),
+      refModel: "UserRequest",
+      refId: newReq._id,
+      before: { role: user.role, systemId: user.name },
+      after: { requestedRole: status.nextRole, approvalStage },
+    })
 
     res.status(201).json({
       success: true,
@@ -292,8 +310,25 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
 
     const rankOrder = { user: 1, seller: 2, super_ds: 3, distributor: 4 }
     const isDowngrade = rankOrder[targetRole] < rankOrder[target.role]
+    const prevRole = target.role
     const prevName = target.name
     await applyRankTransition(target, targetRole, { isDowngrade })
+
+    await logAudit({
+      category: "rank",
+      action: "admin_set_role",
+      summary: `Admin manually changed ${target.fullName || prevName} (${prevName} -> ${target.name}): ${prevRole} -> ${targetRole}${rankLocked !== undefined ? (target.rankLocked ? " [Locked]" : " [Unlocked]") : ""}`,
+      status: "approved",
+      actorType: "admin",
+      actorId: req.user.id,
+      actorName: req.user.name || "Admin",
+      targetUserId: target._id,
+      targetUserName: target.name,
+      refModel: "User",
+      refId: target._id,
+      before: { role: prevRole, systemId: prevName },
+      after: { role: targetRole, systemId: target.name, rankLocked: Boolean(target.rankLocked) },
+    })
 
     // Clear any pending upgrade requests or prior rejection cooldowns when Admin directly updates rank
     await UserRequest.updateMany(

@@ -10,7 +10,9 @@ import { getFirebaseAdmin } from "./utils/firebaseAdmin.js"
 import { checkAndRunScheduledPayout } from "./services/salaryPayoutService.js"
 import { checkAndAutoDisburseRoyalty, resetRoyaltyState } from "./routes/royalty.routes.js"
 import { RoyaltyDistribution } from "./models/RoyaltyPool.js"
-import { checkAndRunWeeklyRankMaintenance, applyRankTransition } from "./services/rankService.js"
+import { checkAndRunWeeklyRankMaintenance, applyRankTransition, getUpgradeRequirement, calculateOrderPPC } from "./services/rankService.js"
+import AuditLog, { logAudit } from "./models/AuditLog.js"
+import { buildFullAuditHistory } from "./services/historyService.js"
 
 // 💚 Server start hote hi ek baar check kar lo Firebase sahi se juda hai ya nahi
 // (asli push bhejne ke time bhi ye hi function call hota hai — yahan sirf status
@@ -1609,6 +1611,17 @@ app.get("/requests/history", protect, allowRoles("admin"), async (req, res) => {
   }
 })
 
+app.get("/requests/full-history", protect, allowRoles("admin"), async (req, res) => {
+  try {
+    const limit = Math.min(800, Math.max(50, parseInt(req.query.limit) || 500))
+    const data = await buildFullAuditHistory({ limit })
+    res.json({ success: true, ...data })
+  } catch (err) {
+    console.error("Full audit history error:", err)
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
       /* =====================================================
    ADD PRODUCT (MONGODB FINAL VERSION)
 ===================================================== */
@@ -1955,6 +1968,21 @@ app.post(
       } catch (mailErr) {
         console.warn("Mailbox provisioning notice:", mailErr.message)
       }
+
+      await logAudit({
+        category: "account",
+        action: req.user.role === "admin" ? "user_created_by_admin" : "member_created",
+        summary: `${req.user.role === "admin" ? "Admin" : req.user.name} created ${newUser.role} account: ${newUser.fullName || newUser.name} (${newUser.name})`,
+        status: "approved",
+        actorType: req.user.role === "admin" ? "admin" : req.user.role,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.role,
+        targetUserId: newUser._id,
+        targetUserName: newUser.name,
+        refModel: "User",
+        refId: newUser._id,
+        after: { role: newUser.role, systemId: newUser.name },
+      })
 
       res.json({
         success: true,
@@ -2952,6 +2980,44 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
         return res.status(400).json({ message: "Invalid targetRank in request" })
       }
 
+      // Guardrail: DS / Super DS / Distributor rank upgrade without explicit Admin override requires valid user request + qualifying confirmed order
+      if (!chosenOverrideRole) {
+        if (!request.requestedBy || String(request.requestedBy) !== String(targetUser._id)) {
+          return res.status(403).json({ message: "Rank upgrade sirf usi user ki bheji hui request se approve ho sakti hai (ya Admin override chunein)." })
+        }
+        const ppcSettings = await PPCSettings.getSettings()
+        const reqRule = getUpgradeRequirement(targetUser, ppcSettings)
+        if (!reqRule.nextRole || request.targetRole !== reqRule.nextRole) {
+          return res.status(400).json({
+            message: `Invalid rank jump (${targetUser.role} -> ${request.targetRole}). Step-by-step request bhejein (${reqRule.nextRole || "none"}) ya Admin khud rank select karein.`
+          })
+        }
+        if (reqRule.requiredOrderPPC > 0) {
+          const qualOrd = request.qualifyingOrderId
+            ? await Order.findById(request.qualifyingOrderId).select("status userId sellerId onBehalfOfId placedById items").lean()
+            : null
+          const uidStr = String(targetUser._id)
+          const belongsToUser = qualOrd && (
+            String(qualOrd.userId) === uidStr ||
+            String(qualOrd.sellerId) === uidStr ||
+            String(qualOrd.onBehalfOfId) === uidStr ||
+            String(qualOrd.placedById) === uidStr
+          )
+          const dbProds = qualOrd
+            ? await Product.find({}).select("_id ppcReward").lean()
+            : []
+          const prodPPCMap = new Map(dbProds.map(p => [String(p._id), Number(p.ppcReward ?? 1)]))
+          const verifiedPPC = qualOrd ? calculateOrderPPC(qualOrd, prodPPCMap) : 0
+          if (!qualOrd || qualOrd.status !== "confirmed" || !belongsToUser || verifiedPPC < reqRule.requiredOrderPPC) {
+            return res.status(400).json({
+              message: `${reqRule.nextRole} ke liye confirmed order me kam se kam ${reqRule.requiredOrderPPC} PPC zaroori hai (verified: ${verifiedPPC} PPC; ya Admin khud role override chunein).`
+            })
+          }
+        }
+      }
+
+      const prevRole = targetUser.role
+      const prevId = targetUser.name
       if (lockRank !== undefined) targetUser.rankLocked = Boolean(lockRank)
       await applyRankTransition(targetUser, effectiveRole, { isDowngrade: false })
 
@@ -2962,6 +3028,24 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
       request.createdUserName = targetUser.name
       request.createdUserEmail = targetUser.email
       await request.save()
+
+      await logAudit({
+        category: "rank",
+        action: "rank_upgrade_approved",
+        summary: `${targetUser.fullName || prevId} (${prevId} -> ${targetUser.name}) upgraded ${prevRole} -> ${effectiveRole}${chosenOverrideRole ? " [Admin Override]" : ` [User Request ${request.qualifyingPPC || 0} PPC]`}`,
+        status: "approved",
+        actorType: "admin",
+        actorId: req.user.id,
+        actorName: chosenOverrideRole ? "Admin (Override)" : (request.distributorDecisionBy ? "Admin (via Distributor)" : "Admin"),
+        targetUserId: targetUser._id,
+        targetUserName: targetUser.name,
+        amountRupees: 0,
+        amountPPC: Number(request.qualifyingPPC || 0),
+        refModel: "UserRequest",
+        refId: request._id,
+        before: { role: prevRole, systemId: prevId },
+        after: { role: effectiveRole, systemId: targetUser.name, adminOverride: Boolean(chosenOverrideRole) },
+      })
 
       await UserRequest.updateMany(
         { requestedBy: targetUser._id, type: "rank_upgrade", status: "rejected", cooldownUntil: { $gt: new Date() } },
@@ -3043,6 +3127,16 @@ app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res)
     }
 
     const effectiveRole = chosenOverrideRole || request.type
+    if (!chosenOverrideRole && ["seller", "super_ds"].includes(effectiveRole)) {
+      const reqActor = request.requestedBy
+        ? await User.findById(request.requestedBy).select("role").lean()
+        : null
+      if (reqActor?.role !== "admin") {
+        return res.status(403).json({
+          message: "DS / Super DS direct account request se nahi ban sakta — pehle User account approve karein aur user khud order karke rank upgrade request bheje (ya Admin override chunein)."
+        })
+      }
+    }
 
     // ⭐ Auto name generate based on actual parent & Admin-decided role
     const autoName = await generateUserId(effectiveRole, User, parentName)
@@ -3884,6 +3978,17 @@ app.post("/admin/nuke", protect, allowRoles("admin"), async (req, res) => {
     } catch (e) { /* ignore if model not yet created */ }
 
     console.log("☢️ ADMIN NUKE by:", req.user?.email, "| Deleted:", results)
+    await logAudit({
+      category: "system",
+      action: "nuke_data",
+      summary: `Admin Data Purge (${targets.join(", ")}) executed`,
+      status: "info",
+      actorType: "admin",
+      actorId: req.user.id,
+      actorName: req.user.name || "Admin",
+      meta: { targets, results },
+    })
+
     res.json({ success: true, deleted: results, message: "Sab kuch delete ho gaya" })
 
   } catch (err) {
