@@ -266,57 +266,105 @@ router.post("/update", auth, allowRoles("admin"), async (req, res) => {
 })
 
 /* ── GET /api/ppc-settings/ledger — Full statement history for logged-in user ── */
-router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin"), async (req, res) => {
-  try {
-    const targetUserId = req.user.id
-    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet companyWallet totalPPCEarned totalDRPEarned totalVendorEarned totalCompanyPPCEarned")
+const describeSlot = (r) => {
+  const pt = r.positionType || "direct"
+  if (pt === "company_direct") return { slotLabel: "Slot 1: Direct Super DS (Unclaimed)", reason: "Order ke waqt seller/buyer ke upar koi Super DS active nahi tha, isliye ye hissa Company Account me gaya." }
+  if (pt === "company_parent") return { slotLabel: "Slot 2: 2nd Super DS (Unclaimed)", reason: "Upline me 2nd Super DS absent tha, isliye ye hissa Company Account me gaya." }
+  if (pt === "company_distributor") return { slotLabel: "Slot 3: Distributor (Unclaimed)", reason: "Upline me koi Distributor absent tha, isliye ye hissa Company Account me gaya." }
+  if (pt === "direct") return { slotLabel: "Slot 1: Direct Super DS", reason: "Buyer/seller ke upar sabse nazdeeki active Super DS ko mila." }
+  if (pt === "parent") return { slotLabel: "Slot 2: 2nd Super DS", reason: "Upline me doosre Super DS ko team commission mila." }
+  if (pt === "distributor") return { slotLabel: "Slot 3: Distributor", reason: "Upline Network Distributor ko distributor share mila." }
+  if (pt === "ds_drp") return { slotLabel: "Seller DRP Cash", reason: "Direct sale par cash DRP commission seedha seller/Super DS ke DRP Wallet me gaya." }
+  if (pt === "vendor_payout") return { slotLabel: "Vendor Product Cost", reason: "Product owner (Vendor) ko base price payout mila." }
+  return { slotLabel: pt, reason: "" }
+}
 
-    const query = { toUser: targetUserId, status: { $ne: "rejected" } }
-    
-    // Date filter
-    const { startDate, endDate, walletType, search } = req.query
-    if (startDate || endDate) {
-      query.createdAt = {}
-      if (startDate) query.createdAt.$gte = new Date(startDate)
-      if (endDate) {
-        const e = new Date(endDate)
-        e.setHours(23, 59, 59, 999)
-        query.createdAt.$lte = e
-      }
-    }
-    if (walletType && walletType !== "all") {
-      query.walletType = walletType
-    }
+const buildLedgerResponse = async ({ targetUserId, viewerRole, startDate, endDate, walletType }) => {
+  const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet companyWallet totalPPCEarned totalDRPEarned totalVendorEarned totalCompanyPPCEarned")
+  if (!userDoc) return null
 
-    const records = await Commission.find(query)
-      .populate("fromUser", "name fullName role phone email")
+  const query = { toUser: targetUserId, status: { $ne: "rejected" } }
+  if (startDate || endDate) {
+    query.createdAt = {}
+    if (startDate) query.createdAt.$gte = new Date(startDate)
+    if (endDate) {
+      const e = new Date(endDate)
+      e.setHours(23, 59, 59, 999)
+      query.createdAt.$lte = e
+    }
+  }
+  if (walletType && walletType !== "all") {
+    query.walletType = walletType
+  }
+
+  const records = await Commission.find(query)
+    .populate("fromUser", "name fullName role phone email")
+    .populate("toUser", "name fullName role")
+    .populate("orderId", "total subtotal discountTotal drpGrossTotal drpNetTotal status createdAt")
+    .sort({ createdAt: -1 })
+    .limit(200)
+
+  const orderIds = [...new Set(records.map(r => r.orderId?._id).filter(Boolean))]
+  const breakdownByOrder = new Map()
+  if (orderIds.length > 0) {
+    const splitFilter = { orderId: { $in: orderIds }, status: { $ne: "rejected" } }
+    if (viewerRole !== "admin") splitFilter.toUser = targetUserId
+    const allSplits = await Commission.find(splitFilter)
       .populate("toUser", "name fullName role")
-      .populate("orderId", "total status createdAt")
-      .sort({ createdAt: -1 })
-      .limit(200)
+      .sort({ level: 1, createdAt: 1 })
+      .lean()
 
-    res.json({
-      success: true,
-      user: {
-        _id: userDoc._id,
-        name: userDoc.name,
-        fullName: userDoc.fullName || userDoc.name,
-        role: userDoc.role,
-        distributorWallet: userDoc.distributorWallet || 0,
-        sellerWallet: userDoc.sellerWallet || 0,
-        userWalletAsSeller: userDoc.userWalletAsSeller || 0,
-        sellerWalletAsSeller: userDoc.sellerWalletAsSeller || 0,
-        drpWallet: userDoc.drpWallet || 0,
-        vendorWallet: userDoc.vendorWallet || 0,
-        royaltyWallet: userDoc.royaltyWallet || 0,
-        companyWallet: userDoc.companyWallet || 0,
-        totalPPCEarned: userDoc.totalPPCEarned || 0,
-        totalDRPEarned: userDoc.totalDRPEarned || 0,
-        totalVendorEarned: userDoc.totalVendorEarned || 0,
-        totalCompanyPPCEarned: userDoc.totalCompanyPPCEarned || 0
-      },
-      totalCount: records.length,
-      ledger: records.map(r => ({
+    for (const s of allSplits) {
+      const oid = String(s.orderId)
+      if (!breakdownByOrder.has(oid)) breakdownByOrder.set(oid, [])
+      const { slotLabel, reason } = describeSlot(s)
+      breakdownByOrder.get(oid).push({
+        _id: s._id,
+        commissionType: s.commissionType || "ppc",
+        positionType: s.positionType || "direct",
+        slotLabel,
+        reason,
+        walletType: s.walletType,
+        percentageShare: s.percentageShare || 0,
+        ppcCount: s.ppcCount || 0,
+        rupeeValue: s.rupeeValue || s.amount || 0,
+        drpGross: s.drpGross || 0,
+        discountGiven: s.discountGiven || 0,
+        toUser: s.toUser ? {
+          _id: s.toUser._id,
+          name: s.toUser.name,
+          fullName: s.toUser.fullName || s.toUser.name,
+          role: s.toUser.role,
+        } : null,
+      })
+    }
+  }
+
+  return {
+    success: true,
+    user: {
+      _id: userDoc._id,
+      name: userDoc.name,
+      fullName: userDoc.fullName || userDoc.name,
+      role: userDoc.role,
+      distributorWallet: userDoc.distributorWallet || 0,
+      sellerWallet: userDoc.sellerWallet || 0,
+      userWalletAsSeller: userDoc.userWalletAsSeller || 0,
+      sellerWalletAsSeller: userDoc.sellerWalletAsSeller || 0,
+      drpWallet: userDoc.drpWallet || 0,
+      vendorWallet: userDoc.vendorWallet || 0,
+      royaltyWallet: userDoc.royaltyWallet || 0,
+      companyWallet: userDoc.companyWallet || 0,
+      totalPPCEarned: userDoc.totalPPCEarned || 0,
+      totalDRPEarned: userDoc.totalDRPEarned || 0,
+      totalVendorEarned: userDoc.totalVendorEarned || 0,
+      totalCompanyPPCEarned: userDoc.totalCompanyPPCEarned || 0,
+    },
+    totalCount: records.length,
+    ledger: records.map(r => {
+      const oid = r.orderId?._id ? String(r.orderId._id) : null
+      const orderSplits = oid ? (breakdownByOrder.get(oid) || []) : []
+      return {
         _id: r._id,
         date: r.createdAt,
         commissionType: r.commissionType || "ppc",
@@ -334,102 +382,52 @@ router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "use
           name: r.fromUser.name,
           fullName: r.fromUser.fullName || r.fromUser.name,
           role: r.fromUser.role,
-          phone: r.fromUser.phone
+          phone: r.fromUser.phone,
         } : null,
         order: r.orderId ? {
           _id: r.orderId._id,
           total: r.orderId.total,
-          status: r.orderId.status
+          subtotal: r.orderId.subtotal || r.orderId.total,
+          discountTotal: r.orderId.discountTotal || 0,
+          status: r.orderId.status,
         } : null,
-        chainInfo: r.chainInfo || {}
-      }))
+        orderSplits,
+        chainInfo: r.chainInfo || {},
+      }
+    }),
+  }
+}
+
+router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin"), async (req, res) => {
+  try {
+    const { startDate, endDate, walletType } = req.query
+    const data = await buildLedgerResponse({
+      targetUserId: req.user.id,
+      viewerRole: req.user.role,
+      startDate,
+      endDate,
+      walletType,
     })
+    if (!data) return res.status(404).json({ success: false, message: "User not found" })
+    res.json(data)
   } catch (err) {
     console.error("Ledger error:", err)
     res.status(500).json({ success: false, message: "Failed to load PPC ledger" })
   }
 })
 
-/* ── GET /api/ppc-settings/ledger/:userId — Admin inspects any user's PPC ledger ── */
 router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
   try {
-    const targetUserId = req.params.userId
-    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet companyWallet totalPPCEarned totalDRPEarned totalVendorEarned totalCompanyPPCEarned")
-    if (!userDoc) {
-      return res.status(404).json({ success: false, message: "User not found" })
-    }
-
-    const query = { toUser: targetUserId, status: { $ne: "rejected" } }
     const { startDate, endDate, walletType } = req.query
-    if (startDate || endDate) {
-      query.createdAt = {}
-      if (startDate) query.createdAt.$gte = new Date(startDate)
-      if (endDate) {
-        const e = new Date(endDate)
-        e.setHours(23, 59, 59, 999)
-        query.createdAt.$lte = e
-      }
-    }
-    if (walletType && walletType !== "all") {
-      query.walletType = walletType
-    }
-
-    const records = await Commission.find(query)
-      .populate("fromUser", "name fullName role phone email")
-      .populate("toUser", "name fullName role")
-      .populate("orderId", "total status createdAt")
-      .sort({ createdAt: -1 })
-      .limit(200)
-
-    res.json({
-      success: true,
-      user: {
-        _id: userDoc._id,
-        name: userDoc.name,
-        fullName: userDoc.fullName || userDoc.name,
-        role: userDoc.role,
-        distributorWallet: userDoc.distributorWallet || 0,
-        sellerWallet: userDoc.sellerWallet || 0,
-        userWalletAsSeller: userDoc.userWalletAsSeller || 0,
-        sellerWalletAsSeller: userDoc.sellerWalletAsSeller || 0,
-        drpWallet: userDoc.drpWallet || 0,
-        vendorWallet: userDoc.vendorWallet || 0,
-        royaltyWallet: userDoc.royaltyWallet || 0,
-        companyWallet: userDoc.companyWallet || 0,
-        totalPPCEarned: userDoc.totalPPCEarned || 0,
-        totalDRPEarned: userDoc.totalDRPEarned || 0,
-        totalVendorEarned: userDoc.totalVendorEarned || 0,
-        totalCompanyPPCEarned: userDoc.totalCompanyPPCEarned || 0
-      },
-      totalCount: records.length,
-      ledger: records.map(r => ({
-        _id: r._id,
-        date: r.createdAt,
-        commissionType: r.commissionType || "ppc",
-        ppcCount: r.ppcCount || 0,
-        ppcBaseRate: r.ppcBaseRate || 40,
-        percentageShare: r.percentageShare || 50,
-        rupeeValue: r.rupeeValue || 0,
-        drpGross: r.drpGross || 0,
-        discountGiven: r.discountGiven || 0,
-        positionType: r.positionType || "direct",
-        walletType: r.walletType,
-        isUserOrder: r.isUserOrder || false,
-        fromUser: r.fromUser ? {
-          _id: r.fromUser._id,
-          name: r.fromUser.name,
-          fullName: r.fromUser.fullName || r.fromUser.name,
-          role: r.fromUser.role,
-          phone: r.fromUser.phone
-        } : null,
-        order: r.orderId ? {
-          _id: r.orderId._id,
-          total: r.orderId.total,
-          status: r.orderId.status
-        } : null,
-        chainInfo: r.chainInfo || {}
-      }))
+    const data = await buildLedgerResponse({
+      targetUserId: req.params.userId,
+      viewerRole: "admin",
+      startDate,
+      endDate,
+      walletType,
     })
+    if (!data) return res.status(404).json({ success: false, message: "User not found" })
+    res.json(data)
   } catch (err) {
     console.error("Admin user ledger error:", err)
     res.status(500).json({ success: false, message: "Failed to load user PPC ledger" })
