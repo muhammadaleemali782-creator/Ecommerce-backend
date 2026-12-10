@@ -70,6 +70,12 @@ router.post("/", protect, async (req, res) => {
       })
     }
 
+    if (me.role === "vendor") {
+      return res.status(403).json({
+        msg: "Vendor account se naya order nahi laga sakte — aap sirf apne products ke incoming orders approve/reject kar sakte ho."
+      })
+    }
+
     const { onBehalfOfId: rawBehalfId, ...orderBody } = req.body
     let behalfUser = null
     if (rawBehalfId) behalfUser = await User.findById(rawBehalfId).select("name role")
@@ -134,14 +140,22 @@ router.post("/", protect, async (req, res) => {
     let discountTotal = 0
     let drpGrossTotal = 0
     let drpNetTotal = 0
+    let orderVendorIds = []
 
     if (rawItems.length > 0) {
       const pids = rawItems.map(i => i.productId || i._id || i.product).filter(Boolean)
       const [dbProds, ppcSettings] = await Promise.all([
-        pids.length ? Product.find({ _id: { $in: pids } }).select("price ppcReward drpType drpValue title").lean() : [],
+        pids.length ? Product.find({ _id: { $in: pids } }).select("price ppcReward drpType drpValue title vendorId").lean() : [],
         PPCSettings.getSettings(),
       ])
       const prodMap = new Map(dbProds.map(p => [String(p._id), p]))
+
+      for (const p of dbProds) {
+        if (p?.vendorId && String(p.vendorId) === String(me._id)) {
+          return res.status(400).json({ msg: "Aap apna hi vendor product khud order nahi kar sakte." })
+        }
+      }
+      orderVendorIds = [...new Set(dbProds.map(p => p?.vendorId).filter(Boolean).map(String))]
 
       subtotal = 0
       sanitizedItems = rawItems.map((it) => {
@@ -187,6 +201,8 @@ router.post("/", protect, async (req, res) => {
       sellerId, userId,
       nearestSellerId: null,
       distributorId:   nearestDistId || null,
+      vendorIds:              orderVendorIds,
+      requiresVendorApproval: orderVendorIds.length > 0,
       status:          "pending",
       ...behalfFields,
       ...orderBody,
@@ -295,6 +311,58 @@ router.put("/dist-approve/:id", protect, allowRoles("distributor"), async (req, 
   }
 })
 
+/* STAGE 2 (when vendor products exist): PUT /orders/vendor-approve/:id */
+router.put("/vendor-approve/:id", protect, async (req, res) => {
+  try {
+    const { note = "" } = req.body
+    const order = await Order.findById(req.params.id)
+    if (!order) return res.status(404).json({ msg: "Order not found" })
+
+    const isAdmin = req.user.role === "admin"
+    let isVendorOwner = Array.isArray(order.vendorIds) && order.vendorIds.some(v => String(v) === String(req.user.id))
+    if (!isVendorOwner && Array.isArray(order.items) && order.items.length > 0) {
+      const pids = order.items.map(i => i.productId || i._id || i.product).filter(Boolean)
+      const owned = pids.length ? await Product.findOne({ _id: { $in: pids }, vendorId: req.user.id }).select("_id").lean() : null
+      if (owned) isVendorOwner = true
+    }
+
+    if (!isVendorOwner && !isAdmin) {
+      return res.status(403).json({ msg: "Sirf is order ke product ke Vendor hi approve kar sakte hain." })
+    }
+    if (order.status === "confirmed") return res.status(400).json({ msg: "Order already confirmed" })
+    if (order.status === "rejected") return res.status(400).json({ msg: "Rejected order approve nahi ho sakta" })
+    if (order.status === "vendor_approved" || order.vendorApproved) {
+      return res.status(400).json({ msg: "Vendor approval pehle hi complete ho chuka hai" })
+    }
+    if (!isAdmin && order.distributorId && !order.distributorApproved && order.status === "pending") {
+      return res.status(400).json({ msg: "Pehle Distributor approval zaroori hai — uske baad Vendor approve kar sakega." })
+    }
+
+    order.status = "vendor_approved"
+    order.requiresVendorApproval = true
+    order.vendorApproved = true
+    order.vendorApprovedAt = new Date()
+    order.vendorApprovedBy = req.user.id
+    order.vendorNote = String(note || "").trim()
+    order.adminBypassedVendor = false
+    await order.save()
+
+    try {
+      const [{ notifyVendorApproved }, admins] = await Promise.all([
+        import("../utils/notifHelper.js"),
+        User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id"),
+      ])
+      const vendorUser = await User.findById(req.user.id).select("name fullName")
+      await notifyVendorApproved({ order, vendor: vendorUser, adminIds: admins.map(a => a._id) })
+    } catch (ne) { console.error("Vendor approve notif error:", ne.message) }
+
+    res.json({ success: true, order, message: "Vendor approval complete — Ab Admin Final Approval ke baad payout credit hoga." })
+  } catch (err) {
+    console.error("Vendor approve error:", err)
+    res.status(500).json({ msg: err.message })
+  }
+})
+
 /* ═══════════════════════════════════════════════
    PUT /orders/admin-approve/:id
    ⭐ STAGE 2: Admin FINAL approve kare
@@ -307,7 +375,7 @@ router.put("/admin-approve/:id", protect, allowRoles("admin"), async (req, res) 
   try {
     const { note = "", noteVisible = false } = req.body
 
-    const existing = await Order.findById(req.params.id).select("status distributorApproved")
+    const existing = await Order.findById(req.params.id).select("status distributorApproved vendorApproved requiresVendorApproval")
     if (!existing) return res.status(404).json({ msg: "Order not found" })
     if (existing.status === "confirmed") return res.status(400).json({ msg: "Already confirmed" })
     if (existing.status === "rejected")  return res.status(400).json({ msg: "Rejected order approve nahi ho sakta" })
@@ -325,6 +393,7 @@ router.put("/admin-approve/:id", protect, allowRoles("admin"), async (req, res) 
           adminNoteVisible: noteVisible,
           approvedByAdmin: true,
           adminBypassedDistributor: !existing.distributorApproved,
+          adminBypassedVendor: Boolean(existing.requiresVendorApproval && !existing.vendorApproved),
         }
       },
       { new: true }
@@ -515,13 +584,23 @@ router.put("/reject/:id", protect, async (req, res) => {
     const isDistributor = req.user.role === "distributor" &&
       (String(order.distributorId) === String(req.user.id) || String(order.placedById) === String(req.user.id))
     const isAdmin = req.user.role === "admin"
+    let isVendorOwner = Array.isArray(order.vendorIds) && order.vendorIds.some(v => String(v) === String(req.user.id))
+    if (!isVendorOwner && Array.isArray(order.items) && order.items.length > 0) {
+      const pids = order.items.map(i => i.productId || i._id || i.product).filter(Boolean)
+      const owned = pids.length ? await Product.findOne({ _id: { $in: pids }, vendorId: req.user.id }).select("_id").lean() : null
+      if (owned) isVendorOwner = true
+    }
 
-    if (!isDistributor && !isAdmin) return res.status(403).json({ msg: "Unauthorized" })
+    if (!isDistributor && !isVendorOwner && !isAdmin) return res.status(403).json({ msg: "Unauthorized" })
     if (order.status === "confirmed") return res.status(400).json({ msg: "Confirmed order reject nahi hoga" })
 
     order.status     = "rejected"
     order.rejectedAt = new Date()
     order.rejectedBy = req.user.id
+    if (isVendorOwner && !isAdmin && !isDistributor) {
+      order.vendorRejectedBy = req.user.id
+      order.vendorNote = note.trim()
+    }
 
     if (isDistributor) {
       order.distributorRejectedAt   = new Date()

@@ -1059,8 +1059,8 @@ export const getMyPPCWallet = async (req, res) => {
       }
     }
 
-    // Any vendor (regardless of rank) sees their Vendor Cash Wallet
-    if (user.isVendor || (user.vendorWallet || 0) > 0) {
+    // Any vendor (dedicated vendor role, isVendor flag, or positive wallet) sees their Vendor Cash Wallet
+    if (user.role === "vendor" || user.isVendor || (user.vendorWallet || 0) > 0) {
       response.wallets.vendorWallet = {
         label: "Vendor Product Cash Wallet",
         isCash: true,

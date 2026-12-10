@@ -13,7 +13,7 @@ const notificationSchema = new mongoose.Schema(
     /* ── Content ── */
     type: {
       type: String,
-      enum: ["new_order", "dist_approved", "confirmed", "rejected", "general"],
+      enum: ["new_order", "dist_approved", "vendor_approved", "confirmed", "rejected", "general"],
       default: "general"
     },
 

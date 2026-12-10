@@ -18,8 +18,8 @@ router.get("/", auth, async (req, res) => {
   }
 })
 
-// Update settings (Admin only)
-router.post("/update", auth, allowRoles("admin"), async (req, res) => {
+// Update settings (Admin & Semi-Admin)
+router.post("/update", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     
     const {
@@ -446,7 +446,7 @@ router.post("/run-salary-payout", auth, allowRoles("admin"), async (req, res) =>
 })
 
 // ⭐ Admin views Company Account (Unclaimed PPC Wallet + ledger)
-router.get("/company-account", auth, allowRoles("admin"), async (req, res) => {
+router.get("/company-account", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const adminAcc = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
       .sort({ createdAt: 1 })
@@ -466,6 +466,147 @@ router.get("/company-account", auth, allowRoles("admin"), async (req, res) => {
       ledger,
     })
   } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+// Distribution Wallet (DPC Daily / DPM Monthly / DPQ Quarterly Point Counters) & Closing Profit Summary
+router.get("/distribution-wallet", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
+  try {
+    const [settings, { RoyaltyPool, RoyaltyDistribution }, ProductMod] = await Promise.all([
+      PPCSettings.getSettings(),
+      import("../models/RoyaltyPool.js"),
+      import("../models/Product.js"),
+    ])
+    const Product = ProductMod.default
+    const pool = await RoyaltyPool.getPool()
+
+    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+    const istNow = new Date(Date.now() + IST_OFFSET_MS)
+    const y = istNow.getUTCFullYear()
+    const m = istNow.getUTCMonth()
+    const d = istNow.getUTCDate()
+    const qStartMonth = Math.floor(m / 3) * 3
+    const dpcStart = new Date(Date.UTC(y, m, d, 0, 0, 0) - IST_OFFSET_MS)
+    const dpmStart = new Date(Date.UTC(y, m, 1, 0, 0, 0) - IST_OFFSET_MS)
+    const dpqStart = new Date(Date.UTC(y, qStartMonth, 1, 0, 0, 0) - IST_OFFSET_MS)
+
+    const [confirmedOrders, allComms, products, recentClosings] = await Promise.all([
+      Order.find({ status: "confirmed" }).select("total items confirmedAt createdAt").lean(),
+      Commission.find({ status: { $ne: "rejected" } })
+        .select("commissionType positionType ppcCount rupeeValue amount createdAt")
+        .lean(),
+      Product.find({}).select("_id ppcReward").lean(),
+      RoyaltyDistribution.find().sort({ createdAt: -1 }).limit(12).lean(),
+    ])
+
+    const prodPPCMap = new Map(products.map(p => [String(p._id), Number(p.ppcReward ?? 1)]))
+    const calcOrderPPC = (ord) => {
+      const items = Array.isArray(ord.items) ? ord.items : []
+      if (!items.length) return 1
+      let sum = 0
+      for (const it of items) {
+        const pid = it.productId || it._id || it.product
+        const unit = prodPPCMap.get(String(pid)) ?? Number(it.ppcReward ?? 1)
+        sum += Math.max(0, unit) * Math.max(1, Number(it.qty || it.quantity || 1))
+      }
+      return Math.round(sum * 100) / 100
+    }
+
+    const makeBucket = () => ({
+      orders: 0,
+      salesRupees: 0,
+      totalPPC: 0,
+      directRetailProfit: 0,
+      directSellingProfit: 0,
+      directTeamProfit: 0,
+      distributorshipProfit: 0,
+      unclaimedCompanyRupees: 0,
+      vendorPayoutRupees: 0,
+      royaltyPoolEstimateRupees: 0,
+    })
+
+    const dpc = makeBucket()
+    const dpm = makeBucket()
+    const dpq = makeBucket()
+    const allTime = makeBucket()
+
+    for (const o of confirmedOrders) {
+      const dt = new Date(o.confirmedAt || o.createdAt || 0)
+      const ppc = calcOrderPPC(o)
+      const rupees = Number(o.total || 0)
+      const targets = [allTime]
+      if (dt >= dpqStart) targets.push(dpq)
+      if (dt >= dpmStart) targets.push(dpm)
+      if (dt >= dpcStart) targets.push(dpc)
+      for (const b of targets) {
+        b.orders += 1
+        b.salesRupees += rupees
+        b.totalPPC += ppc
+      }
+    }
+
+    for (const c of allComms) {
+      const dt = new Date(c.createdAt || 0)
+      const rupees = Number(c.rupeeValue || c.amount || 0)
+      const targets = [allTime]
+      if (dt >= dpqStart) targets.push(dpq)
+      if (dt >= dpmStart) targets.push(dpm)
+      if (dt >= dpcStart) targets.push(dpc)
+      for (const b of targets) {
+        if (c.commissionType === "drp") b.directRetailProfit += rupees
+        else if (c.commissionType === "vendor") b.vendorPayoutRupees += rupees
+        else if (c.commissionType === "company_ppc") b.unclaimedCompanyRupees += rupees
+        else if (c.commissionType === "ppc") {
+          if (c.positionType === "direct") b.directSellingProfit += rupees
+          else if (c.positionType === "parent") b.directTeamProfit += rupees
+          else if (c.positionType === "distributor") b.distributorshipProfit += rupees
+        }
+      }
+    }
+
+    const roundBucket = (b) => {
+      for (const k of Object.keys(b)) {
+        b[k] = Math.round((Number(b[k]) || 0) * 100) / 100
+      }
+      b.royaltyPoolEstimateRupees = Math.round((b.totalPPC * Number(pool.poolMultiplier ?? 10)) * 100) / 100
+      return b
+    }
+
+    res.json({
+      success: true,
+      windows: {
+        dpcStart,
+        dpmStart,
+        dpqStart,
+        currentQuarter: Math.floor(m / 3) + 1,
+      },
+      counters: {
+        dpc: roundBucket(dpc),
+        dpm: roundBucket(dpm),
+        dpq: roundBucket(dpq),
+        allTime: roundBucket(allTime),
+      },
+      rates: {
+        basePPCValue: Number(settings.basePPCValue || 40),
+        equalThreeWaySplit: settings.equalThreeWaySplit !== false,
+        distributionRates: settings.distributionRates || { direct: 33.34, parent: 33.33, distributor: 33.33 },
+        userOrderDistributionRates: settings.userOrderDistributionRates || { direct: 66.67, distributor: 33.33 },
+        drpDefaultType: settings.drpDefaultType || "percent",
+        drpDefaultValue: Number(settings.drpDefaultValue ?? 10),
+        salaryPayoutDay: Number(settings.salaryPayoutDay || 1),
+        poolMultiplier: Number(pool.poolMultiplier ?? 10),
+      },
+      closing: {
+        cycleStart: pool.currentCycle?.startDate || null,
+        lastDistributedAt: pool.lastDistributedAt || null,
+        openCyclePoolRupees: Number(pool.currentCycle?.accumulatedPoolRupees || 0),
+        openCycleTotalPPC: Number(pool.currentCycle?.totalCompanyPPC || 0),
+        recentClosings,
+      },
+    })
+  } catch (err) {
+    console.error("Distribution wallet error:", err)
     res.status(500).json({ success: false, message: err.message })
   }
 })

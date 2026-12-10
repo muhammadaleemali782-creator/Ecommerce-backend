@@ -310,7 +310,8 @@ router.get("/me", auth, async (req, res) => {
       .select(
         "name fullName email role phone address parentId coinBalance walletBalance " +
         "isVendor canCreateUsers canCreateDS rankLocked drpWallet totalDRPEarned totalDRPWithdrawn " +
-        "vendorWallet totalVendorEarned totalVendorWithdrawn royaltyWallet totalRoyaltyEarned totalRoyaltyWithdrawn " +
+        "vendorWallet totalVendorEarned totalVendorWithdrawn vendorPaymentDetails vendorBusinessDetails " +
+        "royaltyWallet totalRoyaltyEarned totalRoyaltyWithdrawn " +
         "rankUpdatedAt lastWeeklyCheckAt downgradedFrom downgradedAt wasDowngradedFromDistributor wasDowngradedFromSuperDS createdAt"
       )
       .populate("parentId", "name role")
@@ -348,9 +349,15 @@ router.put("/profile/update", auth, async (req, res) => {
 /* =====================================================
    ⭐ ADMIN UPDATE ANY USER PROFILE (FullName, Phone, Address, Name)
 ===================================================== */
-router.put("/admin/update/:id", auth, allowRoles("admin"), async (req, res) => {
+router.put("/admin/update/:id", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { fullName, phone, address, name } = req.body
+    if (req.user.role === "semi_admin") {
+      const targetUser = await User.findById(req.params.id).select("role").lean()
+      if (targetUser && ["admin", "semi_admin"].includes(targetUser.role)) {
+        return res.status(403).json({ msg: "Semi-Admin cannot modify Admin accounts" })
+      }
+    }
     const updateData = {}
     if (fullName !== undefined) updateData.fullName = fullName.trim()
     if (phone !== undefined)    updateData.phone    = phone.trim()

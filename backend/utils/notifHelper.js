@@ -152,13 +152,64 @@ export async function notifyDistApproved({ order, distributor, adminIds = [] }) 
       })
   }
 
-  // 3. Admin ko alert bhejo (sirf un admins ko jo is action ke distributor nahi hain)
+  // 3. Agar vendor approval required hai to Vendors ko batao, warna Admins ko
+  if (order.requiresVendorApproval && Array.isArray(order.vendorIds) && order.vendorIds.length > 0) {
+    for (const vId of order.vendorIds) {
+      if (String(vId) !== distId) {
+        await createNotif(vId, "dist_approved",
+          `Vendor Approval Pending: ${distName} ne order #${ordShort} approve kiya (${amt}) - ab aap approve karein.`, {
+            senderName: distName,
+            senderRole: "distributor",
+            orderId:    order._id,
+            targetPage: "vendor-panel",
+          })
+      }
+    }
+  } else {
+    for (const adminId of adminIds) {
+      if (String(adminId) !== distId) {
+        await createNotif(adminId, "dist_approved",
+          `Distributor ${distName} ne order #${ordShort} approve kiya - Admin final approval baaki (${amt})`, {
+            senderName: distName,
+            senderRole: "distributor",
+            orderId:    order._id,
+            targetPage: "admin-orders",
+          })
+      }
+    }
+  }
+}
+
+export async function notifyVendorApproved({ order, vendor, adminIds = [] }) {
+  const ordShort = String(order._id).slice(-6)
+  const vName    = vendor?.fullName || vendor?.name || "Vendor"
+  const amt      = `\u20B9${Number(order.total || 0).toLocaleString("en-IN")}`
+  const vId      = String(vendor?._id || "")
+
+  if (order.userId && String(order.userId) !== vId) {
+    await createNotif(order.userId, "vendor_approved",
+      `Vendor (${vName}) ne order #${ordShort} approve kar di (${amt}) - Admin final approval baaki.`, {
+        senderName: vName,
+        senderRole: "vendor",
+        orderId:    order._id,
+        targetPage: "orders",
+      })
+  }
+  if (order.sellerId && String(order.sellerId) !== vId && String(order.sellerId) !== String(order.userId)) {
+    await createNotif(order.sellerId, "vendor_approved",
+      `Vendor (${vName}) ne order #${ordShort} approve ki (${amt}) - Admin final approval baaki.`, {
+        senderName: vName,
+        senderRole: "vendor",
+        orderId:    order._id,
+        targetPage: "seller-orders",
+      })
+  }
   for (const adminId of adminIds) {
-    if (String(adminId) !== distId) {
-      await createNotif(adminId, "dist_approved",
-        `🔵 ${distName} ne order #${ordShort} approve kiya — Admin approval baaki (${amt})`, {
-          senderName: distName,
-          senderRole: "distributor",
+    if (String(adminId) !== vId) {
+      await createNotif(adminId, "vendor_approved",
+        `Vendor ${vName} ne order #${ordShort} approve ki (${amt}) - Admin Final Approval required.`, {
+          senderName: vName,
+          senderRole: "vendor",
           orderId:    order._id,
           targetPage: "admin-orders",
         })

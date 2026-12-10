@@ -120,11 +120,14 @@ import { notifyNewUserRequest, notifyRequestApproved, notifyRequestRejected, cre
 
 const getAllowedCreationRoles = (actorUser, settings, { includeSuperDSForAdmin = false } = {}) => {
   if (!actorUser) return []
-  if (actorUser.role === "digital_marketing") return []
+  if (actorUser.role === "digital_marketing" || actorUser.role === "vendor") return []
   if (actorUser.role === "admin") {
     return includeSuperDSForAdmin
-      ? ["distributor", "super_ds", "digital_marketing", "seller", "user"]
-      : ["distributor", "digital_marketing", "seller", "user"]
+      ? ["semi_admin", "vendor", "distributor", "super_ds", "digital_marketing", "seller", "user"]
+      : ["vendor", "distributor", "digital_marketing", "seller", "user"]
+  }
+  if (actorUser.role === "semi_admin") {
+    return ["vendor", "distributor", "super_ds", "seller", "user"]
   }
   const controls = settings?.creationControls || {}
   const allowUser = controls.allowAnyUserCreateUser !== false && actorUser.canCreateUsers !== false
@@ -812,7 +815,7 @@ app.get(
       }
 
       /* ================= ADMIN ================= */
-      if (req.user.role === "admin") {
+      if (req.user.role === "admin" || req.user.role === "semi_admin") {
         query = {}
       }
 
@@ -1443,7 +1446,7 @@ app.post(["/store/instant-register-customer", "/api/store/instant-register-custo
   }
 })
 
-app.get("/requests/all", protect, allowRoles("admin"), async (req, res) => {
+app.get("/requests/all", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
 
     const requests = await UserRequest.find({
@@ -1550,7 +1553,7 @@ app.get("/requests/my", protect, async (req, res) => {
 /*==========================================================
         Pending API
 =========================================================*/
-app.get("/requests/pending", protect, allowRoles("admin"), async (req, res) => {
+app.get("/requests/pending", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
 
     const requests = await UserRequest.find({
@@ -1599,7 +1602,7 @@ app.get(
 
 ========================================================*/
 
-app.get("/requests/history", protect, allowRoles("admin"), async (req, res) => {
+app.get("/requests/history", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const requests = await UserRequest.find({ status: { $ne: "pending" } })
       .populate("requestedBy", "name email role")
@@ -1611,7 +1614,7 @@ app.get("/requests/history", protect, allowRoles("admin"), async (req, res) => {
   }
 })
 
-app.get("/requests/full-history", protect, allowRoles("admin"), async (req, res) => {
+app.get("/requests/full-history", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const limit = Math.min(800, Math.max(50, parseInt(req.query.limit) || 500))
     const data = await buildFullAuditHistory({ limit })
@@ -1889,7 +1892,7 @@ app.put(
 app.post(
   "/users/create",
   protect,
-  allowRoles("admin", "distributor", "super_ds", "seller", "user"),
+  allowRoles("admin", "semi_admin", "distributor", "super_ds", "seller", "user"),
   async (req, res) => {
     try {
       const { parentId, email, password, role, assignedProducts, fullName, name: inputName, phone, address, category } = req.body
@@ -1911,7 +1914,7 @@ app.post(
 
       // ⭐ Actual parentId decide karo
       const actualParentId =
-        req.user.role === "admin"
+        ["admin", "semi_admin"].includes(req.user.role)
           ? (parentId ? parentId : null)
           : req.user.id
 
@@ -1948,6 +1951,7 @@ app.post(
         email: finalEmail,
         password: hashed,
         role,
+        isVendor: role === "vendor",
         parentId: actualParentId,
 
         // 🔥 FIX: convert string → ObjectId (UNTOUCHED)
@@ -2008,12 +2012,15 @@ app.post(
 app.get(
   "/users/all-for-product",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
+      const allowedRoleFilter = req.user.role === "admin"
+        ? ["semi_admin", "vendor", "seller", "super_ds", "distributor", "digital_marketing", "user"]
+        : ["vendor", "seller", "super_ds", "distributor", "digital_marketing", "user"]
 
       const users = await User.find({
-        role: { $in: ["seller", "super_ds", "distributor", "digital_marketing", "user"] }
+        role: { $in: allowedRoleFilter }
       })
         .select(
           "name fullName email role phone address parentId isBlocked isDeleted blockedAt deletedAt createdAt " +
@@ -2037,15 +2044,15 @@ app.get(
 app.put(
   "/admin/user-permissions/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
       const target = await User.findById(req.params.id)
       if (!target || target.isDeleted) {
         return res.status(404).json({ message: "User not found" })
       }
-      if (target.role === "admin") {
-        return res.status(400).json({ message: "Admin permissions cannot be modified here" })
+      if (["admin", "semi_admin"].includes(target.role)) {
+        return res.status(400).json({ message: "Admin / Semi-Admin permissions cannot be modified here" })
       }
 
       const { isVendor, canCreateUsers, canCreateDS, rankLocked } = req.body
@@ -2085,7 +2092,7 @@ app.put(
 app.put(
   "/admin/block-user/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
 
@@ -2095,12 +2102,15 @@ app.put(
         return res.status(400).json({ message: "Invalid user id" })
 
       if (String(req.user.id) === String(id))
-        return res.status(400).json({ message: "Admin cannot block self" })
+        return res.status(400).json({ message: "Cannot block self" })
 
       const user = await User.findById(id)
 
       if (!user)
         return res.status(404).json({ message: "User not found" })
+
+      if (["admin", "semi_admin"].includes(user.role))
+        return res.status(403).json({ message: "Admin / Semi-Admin accounts cannot be blocked" })
 
       if (user.isDeleted)
         return res.status(400).json({ message: "Cannot block deleted user" })
@@ -2250,7 +2260,7 @@ app.post(
 app.put(
   "/admin/unblock-user/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
 
@@ -2263,6 +2273,9 @@ app.put(
 
       if (!user)
         return res.status(404).json({ message: "User not found" })
+
+      if (["admin", "semi_admin"].includes(user.role))
+        return res.status(403).json({ message: "Cannot modify Admin / Semi-Admin status" })
 
       if (!user.isBlocked)
         return res.status(400).json({ message: "User already active" })
@@ -2945,7 +2958,7 @@ app.get("/users/wallet/me", protect, async (req, res) => {
 // Single-flight lock so double-clicked Approve / Reject cannot race or create duplicate accounts
 const inFlightRequestOps = new Set()
 
-app.post("/requests/approve/:id", protect, allowRoles("admin"), async (req, res) => {
+app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   const reqId = String(req.params.id)
   if (inFlightRequestOps.has(reqId)) {
     return res.status(409).json({ success: false, message: "Request approval already in progress" })
@@ -3226,7 +3239,7 @@ else if (request.assignAllProducts) {
    ADMIN → REJECT REQUEST
 ===================================================== */
 
-app.post("/requests/reject/:id", protect, allowRoles("admin"), async (req, res) => {
+app.post("/requests/reject/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   const reqId = String(req.params.id)
   if (inFlightRequestOps.has(reqId)) {
     return res.status(409).json({ success: false, message: "Request action already in progress" })
@@ -3325,7 +3338,7 @@ app.get(
 app.get(
   "/users/tree",
   protect,
-  allowRoles("admin","distributor","super_ds","seller","user"),
+  allowRoles("admin","semi_admin","distributor","super_ds","seller","user"),
   async (req, res) => {
 
     try {
@@ -3361,12 +3374,11 @@ app.get(
          ADMIN → FULL TREE
       ===================================================== */
 
-      if (req.user.role === "admin") {
+      if (["admin", "semi_admin"].includes(req.user.role)) {
   const adminUser = users.find(u => u.role === "admin")
   const adminId = adminUser ? String(adminUser._id) : null
 
-  // Non-admin users
-  const nonAdminUsers = users.filter(u => u.role !== "admin")
+  const nonAdminUsers = users.filter(u => !["admin", "semi_admin"].includes(u.role))
 
   // Saare non-admin user IDs
   const nonAdminIds = new Set(nonAdminUsers.map(u => String(u._id)))

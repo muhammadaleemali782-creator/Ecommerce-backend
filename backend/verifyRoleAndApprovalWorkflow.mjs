@@ -1,0 +1,251 @@
+import http from "http"
+import path from "path"
+import { fileURLToPath, pathToFileURL } from "url"
+import dotenv from "dotenv"
+import express from "express"
+import mongoose from "mongoose"
+import jwt from "jsonwebtoken"
+
+const __filename = fileURLToPath(import.meta.url)
+const BACKEND_DIR = path.dirname(__filename)
+dotenv.config({ path: path.join(BACKEND_DIR, ".env") })
+
+const mod = (rel) => import(pathToFileURL(path.join(BACKEND_DIR, rel)).href)
+
+const { default: User } = await mod("models/User.js")
+const { default: Product } = await mod("models/Product.js")
+const { default: Order } = await mod("models/Order.js")
+const { default: Commission } = await mod("commission/commission.model.js")
+const { default: PPCSettings } = await mod("models/PPCSettings.js")
+const { default: Notification } = await mod("models/Notification.js")
+const { default: AuditLog } = await mod("models/AuditLog.js")
+const { generateUserId, hasMatchingRoleId } = await mod("utils/generateUserId.js")
+
+const { default: vendorRoutes } = await mod("routes/vendor.routes.js")
+const { default: orderRoutes } = await mod("routes/orders.js")
+const { default: ppcSettingsRoutes } = await mod("routes/ppcSettings.routes.js")
+const { default: rankRoutes } = await mod("routes/rank.routes.js")
+const { default: royaltyRoutes } = await mod("routes/royalty.routes.js")
+const { default: withdrawalRoutes } = await mod("routes/withdrawal.routes.js")
+
+const app = express()
+app.use(express.json())
+app.use("/api/vendor", vendorRoutes)
+app.use("/orders", orderRoutes)
+app.use("/api/ppc-settings", ppcSettingsRoutes)
+app.use("/api/rank", rankRoutes)
+app.use("/api/royalty", royaltyRoutes)
+app.use("/api/withdrawals", withdrawalRoutes)
+
+const sign = (u) => jwt.sign({ id: String(u._id), role: u.role, name: u.name }, process.env.JWT_SECRET, { expiresIn: "1h" })
+
+const reqJson = async (baseUrl, method, urlPath, token, body) => {
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const data = await res.json().catch(() => ({}))
+  return { status: res.status, data }
+}
+
+const assert = (cond, msg) => {
+  if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`)
+}
+
+const run = async () => {
+  await mongoose.connect(process.env.MONGO_URI)
+  const server = http.createServer(app)
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+  const port = server.address().port
+  const baseUrl = `http://127.0.0.1:${port}`
+
+  const createdUserIds = []
+  const createdProductIds = []
+  const createdOrderIds = []
+  const beforeAdmin = await User.findOne({ role: "admin" }).sort({ createdAt: 1 }).select("_id companyWallet totalCompanyPPCEarned").lean()
+  const beforeSettings = await PPCSettings.getSettings()
+  const origDrpVal = beforeSettings.drpDefaultValue
+
+  try {
+    console.log("1. Testing ID generation for semi_admin & vendor...")
+    const saId = await generateUserId("semi_admin", User)
+    const vnId = await generateUserId("vendor", User)
+    assert(hasMatchingRoleId(saId, "semi_admin") && /^SA\d+$/.test(saId), `Expected SAxxx, got ${saId}`)
+    assert(hasMatchingRoleId(vnId, "vendor") && /^VN\d+$/.test(vnId), `Expected VNxxx, got ${vnId}`)
+    console.log("   OK:", saId, vnId)
+
+    const ts = Date.now()
+    const [adminDoc, semiDoc, vendorDoc, distDoc] = await Promise.all([
+      User.findById(beforeAdmin._id),
+      User.create({ name: saId, fullName: "Test SemiAdmin", email: `test_sa_${ts}@test.local`, password: "x", role: "semi_admin" }),
+      User.create({ name: vnId, fullName: "Test Vendor", email: `test_vn_${ts}@test.local`, password: "x", role: "vendor", isVendor: true }),
+      User.create({ name: `DB999${ts % 100}`, fullName: "Test Dist", email: `test_db_${ts}@test.local`, password: "x", role: "distributor" }),
+    ])
+    createdUserIds.push(semiDoc._id, vendorDoc._id, distDoc._id)
+
+    const dsReal = await User.create({
+      name: `${distDoc.name}/DS999`, fullName: "Test DS", email: `test_ds_${ts}@test.local`, password: "x", role: "seller", parentId: distDoc._id
+    })
+    const custReal = await User.create({
+      name: `${distDoc.name}/DS999/US999`, fullName: "Test Customer", email: `test_us_${ts}@test.local`, password: "x", role: "user", parentId: dsReal._id
+    })
+    createdUserIds.push(dsReal._id, custReal._id)
+
+    const tokAdmin = sign(adminDoc)
+    const tokSemi = sign(semiDoc)
+    const tokVendor = sign(vendorDoc)
+    const tokDist = sign(distDoc)
+    const tokCust = sign(custReal)
+
+    console.log("2. Testing Vendor order placement restriction (must be 403)...")
+    const vOrdAttempt = await reqJson(baseUrl, "POST", "/orders", tokVendor, { customerName: "Bad", phone: "9876543210", address: "Test", items: [] })
+    assert(vOrdAttempt.status === 403, `Expected vendor POST /orders 403, got ${vOrdAttempt.status}`)
+    console.log("   OK: Vendor blocked with 403")
+
+    console.log("3. Testing Vendor profile & product submission...")
+    const pfSave = await reqJson(baseUrl, "PUT", "/api/vendor/profile", tokVendor, {
+      vendorBusinessDetails: { businessName: "Test Herbs Co", gstNumber: "22AAAAA0000A1Z5", panNumber: "ABCDE1234F" },
+      vendorPaymentDetails: { accountHolder: "Test Vendor", bankName: "SBI", accountNumber: "1234567890", ifsc: "SBIN0000001", upiId: "test@upi" },
+      acceptMou: true,
+    })
+    assert(pfSave.status === 200 && pfSave.data.profile?.vendorBusinessDetails?.mouAcceptedAt, "Vendor profile + MOU failed")
+
+    const prodCreated = await Product.create({
+      title: `TEST VENDOR HERB ${ts}`,
+      vendorBasePrice: 400,
+      price: 400,
+      vendorId: vendorDoc._id,
+      vendorStatus: "pending_review",
+      isActive: false,
+      ppcReward: 2,
+    })
+    createdProductIds.push(prodCreated._id)
+
+    // Test multi-role isVendor member cannot order their own product (400)
+    const dsOwnProd = await Product.create({
+      title: `TEST DS OWN ${ts}`,
+      vendorBasePrice: 200,
+      price: 300,
+      vendorId: dsReal._id,
+      vendorStatus: "approved",
+      isActive: true,
+    })
+    createdProductIds.push(dsOwnProd._id)
+    const tokDs = sign(dsReal)
+    const selfBuyRes = await reqJson(baseUrl, "POST", "/orders", tokDs, {
+      customerName: "Self",
+      phone: "9876543210",
+      address: "Addr",
+      items: [{ productId: dsOwnProd._id, qty: 1 }],
+    })
+    assert(selfBuyRes.status === 400, `Expected 400 on buying own vendor product, got ${selfBuyRes.status}`)
+
+    console.log("4. Testing Semi-Admin vendor product approval + rate setting + Distribution Wallet...")
+    const semiReview = await reqJson(baseUrl, "PUT", `/api/vendor/admin/review/${prodCreated._id}`, tokSemi, {
+      action: "approve",
+      price: 1000,
+      mrp: 1200,
+      ppcReward: 2,
+      assignAllUsers: false,
+    })
+    assert(semiReview.status === 200 && semiReview.data.product?.vendorStatus === "approved" && semiReview.data.product?.price === 1000, "Semi-Admin vendor review failed")
+
+    const dwRes = await reqJson(baseUrl, "GET", "/api/ppc-settings/distribution-wallet", tokSemi)
+    assert(dwRes.status === 200 && dwRes.data.counters?.dpc && dwRes.data.counters?.dpm && dwRes.data.counters?.dpq, "Semi-Admin DPC/DPM/DPQ wallet failed")
+
+    const rateUpdate = await reqJson(baseUrl, "POST", "/api/ppc-settings/update", tokSemi, { drpDefaultValue: origDrpVal })
+    assert(rateUpdate.status === 200, `Semi-Admin settings update failed (${rateUpdate.status})`)
+
+    const adminRankBlock = await reqJson(baseUrl, "PUT", `/api/rank/admin/set-role/${adminDoc._id}`, tokSemi, { targetRole: "user" })
+    assert(adminRankBlock.status === 400, `Semi-Admin must not demote Admin (got ${adminRankBlock.status})`)
+
+    // Test Semi-Admin role conversion US -> DS
+    const convertRes = await reqJson(baseUrl, "PUT", `/api/rank/admin/set-role/${custReal._id}`, tokSemi, { targetRole: "seller" })
+    assert(convertRes.status === 200 && convertRes.data.user?.role === "seller", "Semi-Admin role conversion failed")
+    console.log("   OK: Semi-Admin workflows + DPC/DPM/DPQ passed")
+
+    console.log("5. Testing 4-Stage Final Order Approval Flow (Placed -> Dist -> Vendor -> Admin)...")
+    const placeRes = await reqJson(baseUrl, "POST", "/orders", tokCust, {
+      customerName: "Test Buyer",
+      phone: "9876543210",
+      address: "Test Addr",
+      items: [{ productId: prodCreated._id, qty: 2 }],
+    })
+    assert(placeRes.status === 200 && placeRes.data._id, `Order create failed: ${JSON.stringify(placeRes)}`)
+    const orderId = placeRes.data._id
+    createdOrderIds.push(orderId)
+    assert(placeRes.data.status === "pending" && placeRes.data.requiresVendorApproval === true, "Order initial status/vendor flag mismatch")
+
+    // Vendor must NOT skip Distributor when distributor exists
+    const earlyVendor = await reqJson(baseUrl, "PUT", `/orders/vendor-approve/${orderId}`, tokVendor, { note: "early" })
+    assert(earlyVendor.status === 400, `Expected 400 before dist approval, got ${earlyVendor.status}`)
+
+    // Stage 2: Distributor approval
+    const distApp = await reqJson(baseUrl, "PUT", `/orders/dist-approve/${orderId}`, tokDist, { note: "dist ok" })
+    assert(distApp.status === 200 && distApp.data.order.status === "dist_approved", "Dist approval failed")
+    let vCheck = await User.findById(vendorDoc._id).select("vendorWallet").lean()
+    assert(vCheck.vendorWallet === 0, "Vendor wallet must remain 0 after dist_approved")
+
+    // Stage 3: Vendor approval
+    const vendApp = await reqJson(baseUrl, "PUT", `/orders/vendor-approve/${orderId}`, tokVendor, { note: "packed & ready" })
+    assert(vendApp.status === 200 && vendApp.data.order.status === "vendor_approved", "Vendor approval failed")
+    vCheck = await User.findById(vendorDoc._id).select("vendorWallet").lean()
+    assert(vCheck.vendorWallet === 0, "Vendor wallet must remain 0 after vendor_approved until Admin Final Approval")
+
+    // Vendor Orders list check
+    const vOrdersRes = await reqJson(baseUrl, "GET", "/api/vendor/orders", tokVendor)
+    assert(vOrdersRes.status === 200 && vOrdersRes.data.orders.some(o => String(o._id) === String(orderId)), "Vendor /orders missing order")
+
+    // Stage 4: Admin Final Approval -> triggers vendorWallet payout (400 * 2 = 800)
+    const adminApp = await reqJson(baseUrl, "PUT", `/orders/admin-approve/${orderId}`, tokAdmin, { note: "final" })
+    assert(adminApp.status === 200 && adminApp.data.order.status === "confirmed", "Admin final approval failed")
+
+    vCheck = await User.findById(vendorDoc._id).select("vendorWallet totalVendorEarned").lean()
+    assert(vCheck.vendorWallet === 800 && vCheck.totalVendorEarned === 800, `Expected vendorWallet=800 after Admin Final Approval, got ${vCheck.vendorWallet}`)
+    console.log("   OK: 4-Stage Order Approval & Vendor Wallet Payout (Rs.800) verified!")
+
+    console.log("ALL INTEGRATION CHECKS PASSED!")
+  } finally {
+    if (createdOrderIds.length) {
+      await Commission.deleteMany({ orderId: { $in: createdOrderIds } })
+      await Notification.deleteMany({ orderId: { $in: createdOrderIds } })
+      await AuditLog.deleteMany({ refId: { $in: createdOrderIds } })
+      await Order.deleteMany({ _id: { $in: createdOrderIds } })
+    }
+    if (createdProductIds.length) {
+      await Product.deleteMany({ _id: { $in: createdProductIds } })
+    }
+    if (createdUserIds.length) {
+      try {
+        const { deleteMailboxUser } = await mod("services/mailServerClient.js")
+        const createdUsers = await User.find({ _id: { $in: createdUserIds } }).select("name email").lean()
+        for (const u of createdUsers) {
+          if (u?.name) await deleteMailboxUser({ identifier: u.name }).catch(() => {})
+          if (u?.email) await deleteMailboxUser({ identifier: u.email }).catch(() => {})
+        }
+      } catch {}
+      await Notification.deleteMany({ userId: { $in: createdUserIds } })
+      await AuditLog.deleteMany({ $or: [{ actorId: { $in: createdUserIds } }, { targetUserId: { $in: createdUserIds } }] })
+      await User.deleteMany({ _id: { $in: createdUserIds } })
+    }
+    if (beforeAdmin?._id) {
+      await User.findByIdAndUpdate(beforeAdmin._id, {
+        $set: {
+          companyWallet: beforeAdmin.companyWallet || 0,
+          totalCompanyPPCEarned: beforeAdmin.totalCompanyPPCEarned || 0,
+        }
+      })
+    }
+    server.close()
+    await mongoose.disconnect()
+  }
+}
+
+run().catch((err) => {
+  console.error("TEST FAILED:", err)
+  process.exit(1)
+})

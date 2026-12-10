@@ -39,7 +39,7 @@ const orderSchema = new mongoose.Schema(
     // ══════════════════════════════════════════════════
     status: {
       type: String,
-      enum: ["pending", "dist_approved", "confirmed", "rejected"],
+      enum: ["pending", "dist_approved", "vendor_approved", "confirmed", "rejected"],
       default: "pending",
       index: true
     },
@@ -61,9 +61,19 @@ const orderSchema = new mongoose.Schema(
     // ⭐ Kya yeh note seller/user ko dikhana hai?
     adminNoteVisible: { type: Boolean, default: false },
 
-    // Admin bypass flag (distributor ke bina bhi approve kar sakta hai)
+    // Admin bypass flag (distributor/vendor ke bina bhi approve kar sakta hai)
     approvedByAdmin:          { type: Boolean, default: false },
     adminBypassedDistributor: { type: Boolean, default: false },
+    adminBypassedVendor:      { type: Boolean, default: false },
+
+    // Vendor Approval Stage (User -> Distributor -> Vendor -> Admin)
+    vendorIds:              [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    requiresVendorApproval: { type: Boolean, default: false },
+    vendorApproved:         { type: Boolean, default: false },
+    vendorApprovedAt:       { type: Date,    default: null },
+    vendorApprovedBy:       { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    vendorNote:             { type: String,  default: "" },
+    vendorRejectedBy:       { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
 
     // ── TIMESTAMPS ──
     confirmedAt: { type: Date,                                       default: null },

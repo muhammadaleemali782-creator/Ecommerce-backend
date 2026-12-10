@@ -54,12 +54,31 @@ export const generateUserId = async (role, UserModel, parentName = null) => {
 
   /* ── Role prefix ── */
   let prefix = ""
+  if (role === "semi_admin") prefix = "SA"
+  if (role === "vendor") prefix = "VN"
   if (role === "digital_marketing") prefix = "DM"
   if (role === "distributor") prefix = "DB"
   if (role === "seller") prefix = "DS"
   if (role === "super_ds") prefix = "SDS"
   if (role === "user")        prefix = "US"
   if (!prefix) throw new Error(`Unknown role: ${role}`)
+
+  if (role === "semi_admin" || role === "vendor") {
+    return withScopeLock(`${prefix}:global`, async () => {
+      const nameRegex = new RegExp(`^${prefix}\\d+$`)
+      const existing = await UserModel.find({
+        name: { $regex: nameRegex }
+      }).select("name").lean()
+
+      const usedNums = new Set()
+      existing.forEach(u => {
+        const match = u.name.match(new RegExp(`^${prefix}(\\d+)$`))
+        if (match) usedNums.add(parseInt(match[1], 10))
+      })
+
+      return reserveNext(prefix, usedNums, n => `${prefix}${String(n).padStart(3, "0")}`)
+    })
+  }
 
   /* =========================================
      DIGITAL MARKETING — global DM counter
@@ -194,6 +213,8 @@ export const hasMatchingRoleId = (name, role) => {
   const val = String(name || "").trim()
   if (!val) return false
   if (role === "admin") return true
+  if (role === "semi_admin") return /^SA\d+$/.test(val)
+  if (role === "vendor") return /^VN\d+$/.test(val)
   if (role === "digital_marketing") return /^DM\d+$/.test(val)
   if (role === "distributor") return /^DB\d+$/.test(val)
   if (role === "super_ds") return /^(?:DB\d+\/)?SDS\d+$/.test(val)

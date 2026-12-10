@@ -98,7 +98,7 @@ const userSchema = new mongoose.Schema(
     /* ================= ROLE & HIERARCHY ================= */
     role: {
       type: String,
-      enum: ["admin", "digital_marketing", "distributor", "super_ds", "seller", "user"],
+      enum: ["admin", "semi_admin", "vendor", "digital_marketing", "distributor", "super_ds", "seller", "user"],
       default: "seller",
       index: true
     },
@@ -344,6 +344,23 @@ const userSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: 0
+    },
+
+    vendorPaymentDetails: {
+      accountHolder: { type: String, default: "", trim: true },
+      accountNumber: { type: String, default: "", trim: true },
+      ifsc:          { type: String, default: "", trim: true },
+      bankName:      { type: String, default: "", trim: true },
+      upiId:         { type: String, default: "", trim: true },
+    },
+
+    vendorBusinessDetails: {
+      businessName:        { type: String, default: "", trim: true },
+      gstNumber:           { type: String, default: "", trim: true },
+      panNumber:           { type: String, default: "", trim: true },
+      aadharNumber:        { type: String, default: "", trim: true },
+      mouAcceptedAt:       { type: Date, default: null },
+      certificateIssuedAt: { type: Date, default: null },
     },
 
     /* =====================================================

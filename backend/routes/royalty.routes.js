@@ -10,7 +10,7 @@ import { logAudit } from "../models/AuditLog.js"
 const router = express.Router()
 
 /* ── GET /api/royalty/settings — Admin & Distributor view settings & current pool status ── */
-router.get("/status", protect, allowRoles("admin", "distributor"), async (req, res) => {
+router.get("/status", protect, allowRoles("admin", "semi_admin", "distributor"), async (req, res) => {
   try {
     const pool = await RoyaltyPool.getPool()
     const settings = await PPCSettings.getSettings()
@@ -84,7 +84,7 @@ router.get("/status", protect, allowRoles("admin", "distributor"), async (req, r
         projectedSharePerDistributorPPC: Math.round(sharePPC * 100) / 100,
         projectedSharePerDistributorRupees: Math.round(shareRupees * 100) / 100
       },
-      distributors: req.user.role === "admin" ? distributors : undefined,
+      distributors: ["admin", "semi_admin"].includes(req.user.role) ? distributors : undefined,
       myHistory,
       myRoyaltyWallet: req.user.role === "distributor" ? ((await User.findById(req.user.id).select("royaltyWallet"))?.royaltyWallet || 0) : 0
     })
@@ -223,7 +223,7 @@ export const checkAndAutoDisburseRoyalty = async () => {
 }
 
 /* ── PUT /api/royalty/settings — Admin updates pool % & cycle ── */
-router.put("/settings", protect, allowRoles("admin"), async (req, res) => {
+router.put("/settings", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { poolMultiplier, poolPercentage, cyclePeriod, isActive } = req.body
     const pool = await RoyaltyPool.getPool()
@@ -247,7 +247,7 @@ router.put("/settings", protect, allowRoles("admin"), async (req, res) => {
 })
 
 /* ── POST /api/royalty/disburse — Admin triggers monthly payout to all Distributors ── */
-router.post("/disburse", protect, allowRoles("admin"), async (req, res) => {
+router.post("/disburse", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { distRecord, poolRupees, distributorsCount } = await executeRoyaltyDisbursement({ disbursedBy: req.user.id })
 
@@ -319,7 +319,7 @@ router.post("/reset", protect, allowRoles("admin"), async (req, res) => {
   }
 })
 
-router.get("/history", protect, allowRoles("admin", "distributor"), async (req, res) => {
+router.get("/history", protect, allowRoles("admin", "semi_admin", "distributor"), async (req, res) => {
   try {
     const history = await RoyaltyDistribution.find()
       .sort({ createdAt: -1 })

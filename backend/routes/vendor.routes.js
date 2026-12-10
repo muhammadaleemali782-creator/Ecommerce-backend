@@ -22,7 +22,7 @@ const storage = multer.diskStorage({
 const upload = multer({ storage })
 
 const requireVendorOrAdmin = async (req, res, next) => {
-  if (req.user?.role === "admin" || req.user?.isVendor) return next()
+  if (["admin", "semi_admin", "vendor"].includes(req.user?.role) || req.user?.isVendor) return next()
   return res.status(403).json({
     success: false,
     message: "Vendor panel access enabled nahi hai. Admin se approval lein.",
@@ -234,7 +234,7 @@ router.get("/my-sales", protect, requireVendorOrAdmin, async (req, res) => {
 })
 
 /* ── GET /api/vendor/admin/products — Admin lists all vendor products ── */
-router.get("/admin/products", protect, allowRoles("admin"), async (req, res) => {
+router.get("/admin/products", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const products = await Product.find({ vendorId: { $ne: null } })
       .populate("vendorId", "name fullName role email phone")
@@ -254,8 +254,7 @@ router.get("/admin/products", protect, allowRoles("admin"), async (req, res) => 
   }
 })
 
-/* ── PUT /api/vendor/admin/review/:id — Admin reviews, increases selling price, sets PPC/DRP & publishes ── */
-router.put("/admin/review/:id", protect, allowRoles("admin"), async (req, res) => {
+router.put("/admin/review/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const product = await Product.findById(req.params.id)
     if (!product || !product.vendorId) {
@@ -362,6 +361,141 @@ router.put("/admin/review/:id", protect, allowRoles("admin"), async (req, res) =
     res.json({ success: true, product, message: "Vendor product approved & published to store!" })
   } catch (err) {
     console.error("Vendor review error:", err)
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* GET /api/vendor/profile — Vendor details, bank/UPI payment details & KYC */
+router.get("/profile", protect, requireVendorOrAdmin, async (req, res) => {
+  try {
+    const u = await User.findById(req.user.id)
+      .select("name fullName email phone address role isVendor createdAt vendorWallet totalVendorEarned totalVendorWithdrawn vendorPaymentDetails vendorBusinessDetails")
+      .lean()
+    if (!u) return res.status(404).json({ success: false, message: "Vendor not found" })
+    res.json({ success: true, profile: u })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* PUT /api/vendor/profile — Update Vendor profile, payment & KYC/MOU details */
+router.put("/profile", protect, requireVendorOrAdmin, async (req, res) => {
+  try {
+    const { fullName, phone, address, vendorPaymentDetails, vendorBusinessDetails, acceptMou } = req.body
+    const user = await User.findById(req.user.id)
+    if (!user) return res.status(404).json({ success: false, message: "Vendor not found" })
+
+    if (fullName !== undefined) user.fullName = String(fullName).trim()
+    if (phone !== undefined) user.phone = String(phone).trim()
+    if (address !== undefined) user.address = String(address).trim()
+
+    if (vendorPaymentDetails && typeof vendorPaymentDetails === "object") {
+      user.vendorPaymentDetails = {
+        accountHolder: String(vendorPaymentDetails.accountHolder || user.vendorPaymentDetails?.accountHolder || "").trim(),
+        accountNumber: String(vendorPaymentDetails.accountNumber || user.vendorPaymentDetails?.accountNumber || "").trim(),
+        ifsc: String(vendorPaymentDetails.ifsc || user.vendorPaymentDetails?.ifsc || "").trim().toUpperCase(),
+        bankName: String(vendorPaymentDetails.bankName || user.vendorPaymentDetails?.bankName || "").trim(),
+        upiId: String(vendorPaymentDetails.upiId || user.vendorPaymentDetails?.upiId || "").trim(),
+      }
+    }
+
+    if (vendorBusinessDetails && typeof vendorBusinessDetails === "object") {
+      user.vendorBusinessDetails = {
+        businessName: String(vendorBusinessDetails.businessName || user.vendorBusinessDetails?.businessName || "").trim(),
+        gstNumber: String(vendorBusinessDetails.gstNumber || user.vendorBusinessDetails?.gstNumber || "").trim().toUpperCase(),
+        panNumber: String(vendorBusinessDetails.panNumber || user.vendorBusinessDetails?.panNumber || "").trim().toUpperCase(),
+        aadharNumber: String(vendorBusinessDetails.aadharNumber || user.vendorBusinessDetails?.aadharNumber || "").trim(),
+        mouAcceptedAt: user.vendorBusinessDetails?.mouAcceptedAt || null,
+        certificateIssuedAt: user.vendorBusinessDetails?.certificateIssuedAt || user.createdAt || new Date(),
+      }
+    }
+
+    if (acceptMou === true) {
+      const existingBiz = user.vendorBusinessDetails?.toObject?.() || user.vendorBusinessDetails || {}
+      user.vendorBusinessDetails = {
+        ...existingBiz,
+        mouAcceptedAt: existingBiz.mouAcceptedAt || new Date(),
+        certificateIssuedAt: existingBiz.certificateIssuedAt || user.createdAt || new Date(),
+      }
+    }
+
+    await user.save()
+    const fresh = await User.findById(user._id)
+      .select("name fullName email phone address role isVendor createdAt vendorWallet totalVendorEarned totalVendorWithdrawn vendorPaymentDetails vendorBusinessDetails")
+      .lean()
+    res.json({ success: true, profile: fresh, message: "Vendor profile & payment details saved." })
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
+/* GET /api/vendor/orders — Pending & Past Orders containing this vendor's products */
+router.get("/orders", protect, requireVendorOrAdmin, async (req, res) => {
+  try {
+    const Order = (await import("../models/Order.js")).default
+    const myProds = await Product.find({ vendorId: req.user.id }).select("_id title vendorBasePrice price").lean()
+    const myProdMap = new Map(myProds.map(p => [String(p._id), p]))
+    const myProdIds = myProds.map(p => p._id)
+
+    const orders = await Order.find({
+      $or: [
+        { vendorIds: req.user.id },
+        { "items.productId": { $in: myProdIds } },
+      ],
+    })
+      .populate("userId", "name fullName phone")
+      .populate("sellerId", "name fullName role")
+      .populate("distributorId", "name fullName role")
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean()
+
+    const shaped = orders.map((o) => {
+      const vendorItems = []
+      let vendorPayoutTotal = 0
+      for (const it of (o.items || [])) {
+        const pid = String(it.productId || it._id || it.product || "")
+        const p = myProdMap.get(pid)
+        if (p) {
+          const qty = Math.max(1, Number(it.qty || it.quantity || 1))
+          const unitBase = Number(p.vendorBasePrice ?? p.price ?? 0)
+          const payout = Math.round(unitBase * qty * 100) / 100
+          vendorPayoutTotal += payout
+          vendorItems.push({
+            productId: p._id,
+            title: p.title || it.productName || "Product",
+            qty,
+            unitBasePrice: unitBase,
+            payoutAmount: payout,
+          })
+        }
+      }
+      return {
+        _id: o._id,
+        status: o.status,
+        createdAt: o.createdAt,
+        confirmedAt: o.confirmedAt,
+        rejectedAt: o.rejectedAt,
+        customerName: o.customerName,
+        phone: o.phone,
+        address: o.address,
+        distributorApproved: Boolean(o.distributorApproved),
+        distributorApprovedAt: o.distributorApprovedAt,
+        vendorApproved: Boolean(o.vendorApproved),
+        vendorApprovedAt: o.vendorApprovedAt,
+        vendorNote: o.vendorNote || "",
+        approvedByAdmin: Boolean(o.approvedByAdmin),
+        requiresVendorApproval: Boolean(o.requiresVendorApproval),
+        hasDistributor: Boolean(o.distributorId),
+        distributor: o.distributorId ? { name: o.distributorId.name, fullName: o.distributorId.fullName } : null,
+        seller: o.sellerId ? { name: o.sellerId.name, fullName: o.sellerId.fullName, role: o.sellerId.role } : null,
+        vendorItems,
+        vendorPayoutTotal: Math.round(vendorPayoutTotal * 100) / 100,
+      }
+    })
+
+    res.json({ success: true, orders: shaped })
+  } catch (err) {
     res.status(500).json({ success: false, message: err.message })
   }
 })

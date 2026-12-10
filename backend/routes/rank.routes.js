@@ -289,7 +289,7 @@ router.post("/admin/run-weekly-check", protect, allowRoles("admin"), async (req,
 })
 
 /* ── PUT /api/rank/admin/set-role/:id — Admin manually promotes/demotes single-ID rank ── */
-router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res) => {
+router.put("/admin/set-role/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { targetRole, rankLocked } = req.body
     if (!["user", "seller", "super_ds", "distributor"].includes(targetRole)) {
@@ -298,7 +298,9 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
 
     const target = await User.findById(req.params.id)
     if (!target || target.isDeleted) return res.status(404).json({ success: false, message: "User not found" })
-    if (target.role === "admin") return res.status(400).json({ success: false, message: "Admin rank cannot be changed" })
+    if (["admin", "semi_admin", "vendor"].includes(target.role)) {
+      return res.status(400).json({ success: false, message: `${target.role} role cannot be converted via rank conversion` })
+    }
 
     if (rankLocked !== undefined) target.rankLocked = Boolean(rankLocked)
 

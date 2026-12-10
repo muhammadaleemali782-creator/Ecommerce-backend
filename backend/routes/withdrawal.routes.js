@@ -30,7 +30,7 @@ const ALLOWED_WITHDRAW_WALLETS = [
 /* =====================================================
    USER → CREATE WITHDRAWAL REQUEST
 ===================================================== */
-router.post("/request", auth, allowRoles("distributor", "super_ds", "seller", "user"), async (req, res) => {
+router.post("/request", auth, allowRoles("vendor", "distributor", "super_ds", "seller", "user"), async (req, res) => {
   try {
     
     const { walletType, amount, paymentMethod, paymentDetails, qrBase64 } = req.body
@@ -71,7 +71,7 @@ router.post("/request", auth, allowRoles("distributor", "super_ds", "seller", "u
       return res.status(404).json({ message: "User not found" })
     }
 
-    if (walletType === "vendorWallet" && !user.isVendor && !(user.vendorWallet > 0)) {
+    if (walletType === "vendorWallet" && user.role !== "vendor" && !user.isVendor && !(user.vendorWallet > 0)) {
       return res.status(403).json({ message: "Vendor access required to withdraw from vendorWallet" })
     }
 
@@ -206,7 +206,7 @@ router.post("/request", auth, allowRoles("distributor", "super_ds", "seller", "u
 /* =====================================================
    USER → MY WITHDRAWAL REQUESTS
 ===================================================== */
-router.get("/my-requests", auth, allowRoles("distributor", "super_ds", "seller", "user"), async (req, res) => {
+router.get("/my-requests", auth, allowRoles("vendor", "distributor", "super_ds", "seller", "user"), async (req, res) => {
   try {
     
     const requests = await WithdrawalRequest.find({
