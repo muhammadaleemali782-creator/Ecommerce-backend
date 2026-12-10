@@ -5,6 +5,8 @@ import Commission from "../commission/commission.model.js"
 import PPCSettings from "../models/PPCSettings.js"
 import UserRequest from "../models/UserRequest.js"
 import { createNotif } from "../utils/notifHelper.js"
+import { generateUserId, hasMatchingRoleId } from "../utils/generateUserId.js"
+import { provisionMailbox } from "./mailServerClient.js"
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -254,7 +256,21 @@ export const getRankStatus = async (userId) => {
 export const applyRankTransition = async (user, targetRole, { isDowngrade = false } = {}) => {
   const prevRole = user.role
   const now = new Date()
+  const oldName = user.name
+  const shouldRename = prevRole !== targetRole || !hasMatchingRoleId(oldName, targetRole)
+
+  let newName = oldName
+  if (shouldRename && ["user", "seller", "super_ds", "distributor", "digital_marketing"].includes(targetRole)) {
+    let parentName = null
+    if (user.parentId) {
+      const parent = await User.findById(user.parentId).select("name role").lean()
+      if (parent && parent.role !== "admin") parentName = parent.name
+    }
+    newName = await generateUserId(targetRole, User, parentName)
+  }
+
   user.role = targetRole
+  user.name = newName
   user.rankUpdatedAt = now
   user.lastWeeklyCheckAt = now
 
@@ -271,6 +287,18 @@ export const applyRankTransition = async (user, targetRole, { isDowngrade = fals
   }
 
   await user.save()
+
+  if (newName !== oldName) {
+    try {
+      const withPass = await User.findById(user._id).select("+password").lean()
+      if (withPass?.password) {
+        await provisionMailbox({ identifier: newName, passwordHash: withPass.password })
+      }
+    } catch (mailErr) {
+      console.warn("[RankTransition] Mailbox sync notice:", mailErr.message)
+    }
+    console.log(`\u{1F194} [RankTransition] ${oldName} -> ${newName} (${prevRole} -> ${targetRole})`)
+  }
   return user
 }
 

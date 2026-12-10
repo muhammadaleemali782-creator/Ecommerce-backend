@@ -31,14 +31,14 @@ router.get("/status", protect, allowRoles("admin", "distributor"), async (req, r
       },
       { $group: { _id: null, totalPPC: { $sum: "$ppcCount" } } }
     ])
-    const totalPPC = distComms[0]?.totalPPC ?? (pool.currentCycle.totalCompanyPPC || 0)
+    const totalPPC = Number(distComms[0]?.totalPPC || 0)
     pool.currentCycle.totalCompanyPPC = totalPPC
     const rsPerPPC = pool.poolMultiplier ?? 10
     const poolRupees = totalPPC * rsPerPPC
     const poolPPC = rate > 0 ? (poolRupees / rate) : 0
-    const distCount = distributors.length || 1
-    const shareRupees = poolRupees / distCount
-    const sharePPC = poolPPC / distCount
+    const distCount = distributors.length
+    const shareRupees = distCount > 0 ? (poolRupees / distCount) : 0
+    const sharePPC = distCount > 0 ? (poolPPC / distCount) : 0
 
     // Keep pool in sync
     if (pool.currentCycle.accumulatedPoolRupees !== poolRupees || pool.currentCycle.accumulatedPoolPPC !== poolPPC) {
@@ -124,7 +124,7 @@ export const executeRoyaltyDisbursement = async ({ disbursedBy = null }) => {
     },
     { $group: { _id: null, totalPPC: { $sum: "$ppcCount" } } }
   ])
-  const totalPPC = distComms[0]?.totalPPC ?? (pool.currentCycle.totalCompanyPPC || 0)
+  const totalPPC = Number(distComms[0]?.totalPPC || 0)
   pool.currentCycle.totalCompanyPPC = totalPPC
   const rsPerPPC = pool.poolMultiplier ?? 10
   const poolRupees = totalPPC * rsPerPPC
@@ -262,6 +262,52 @@ router.post("/disburse", protect, allowRoles("admin"), async (req, res) => {
 })
 
 /* ── GET /api/royalty/history — Distribution logs ── */
+export const resetRoyaltyState = async ({ clearHistory = true, resetWallets = false } = {}) => {
+  const pool = await RoyaltyPool.getPool()
+  const now = new Date()
+  pool.currentCycle = {
+    startDate: now,
+    totalCompanyPPC: 0,
+    totalCompanySalesRupees: 0,
+    accumulatedPoolPPC: 0,
+    accumulatedPoolRupees: 0,
+  }
+  pool.lastDistributedAt = null
+  await pool.save()
+
+  let deletedHistoryCount = 0
+  if (clearHistory) {
+    const res = await RoyaltyDistribution.deleteMany({})
+    deletedHistoryCount = res.deletedCount || 0
+  }
+
+  if (resetWallets) {
+    await User.updateMany(
+      { role: { $ne: "admin" } },
+      { $set: { royaltyWallet: 0, totalRoyaltyEarned: 0, totalRoyaltyWithdrawn: 0 } }
+    )
+  }
+
+  return { deletedHistoryCount, walletsReset: Boolean(resetWallets), resetAt: now }
+}
+
+/* ── POST /api/royalty/reset — Admin resets current pool cycle & optional history/wallets ── */
+router.post("/reset", protect, allowRoles("admin"), async (req, res) => {
+  try {
+    const clearHistory = req.body?.clearHistory !== false
+    const resetWallets = Boolean(req.body?.resetWallets)
+    const result = await resetRoyaltyState({ clearHistory, resetWallets })
+    res.json({
+      success: true,
+      ...result,
+      message: `\u2705 Royalty Pool reset ho gaya (${result.deletedHistoryCount} historical records cleared${result.walletsReset ? ", wallets reset" : ""}).`,
+    })
+  } catch (err) {
+    console.error("Royalty reset error:", err)
+    res.status(500).json({ success: false, message: err.message })
+  }
+})
+
 router.get("/history", protect, allowRoles("admin", "distributor"), async (req, res) => {
   try {
     const history = await RoyaltyDistribution.find()

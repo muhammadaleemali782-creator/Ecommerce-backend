@@ -370,13 +370,13 @@ router.post("/admin/approve/:id", auth, allowRoles("admin"), async (req, res) =>
 
     const incPatch = { [request.walletType]: -request.amount }
     let rupeesPaid = 0
+    let lockedRate = request.ppcRateAtRequest || 0
     if (CASH_WALLETS.includes(request.walletType)) {
       rupeesPaid = request.amount
       if (request.walletType === "royaltyWallet") incPatch.totalRoyaltyWithdrawn = request.amount
       else if (request.walletType === "drpWallet") incPatch.totalDRPWithdrawn = request.amount
       else if (request.walletType === "vendorWallet") incPatch.totalVendorWithdrawn = request.amount
     } else {
-      const lockedRate = request.ppcRateAtRequest || 0
       const lockedPercentage = request.percentageAtRequest || 50
       rupeesPaid = request.amount * lockedRate * (lockedPercentage / 100)
       incPatch.totalWithdrawn = request.amount
@@ -546,7 +546,7 @@ router.post("/sheet-sync", async (req, res) => {
     } else if (newStatus === "rejected" && request.status !== "rejected") {
       request.status = "rejected"
       request.rejectedAt = new Date()
-      request.rejectionReason = remarks || "Rejected via Google Sheet"
+      request.adminNote = (remarks && String(remarks).trim()) || request.adminNote || "Rejected via Google Sheet"
     }
 
     if (utrNumber) {

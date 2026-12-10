@@ -8,7 +8,8 @@ import mongoose from "mongoose"
 import zlib from "node:zlib"
 import { getFirebaseAdmin } from "./utils/firebaseAdmin.js"
 import { checkAndRunScheduledPayout } from "./services/salaryPayoutService.js"
-import { checkAndAutoDisburseRoyalty } from "./routes/royalty.routes.js"
+import { checkAndAutoDisburseRoyalty, resetRoyaltyState } from "./routes/royalty.routes.js"
+import { RoyaltyDistribution } from "./models/RoyaltyPool.js"
 import { checkAndRunWeeklyRankMaintenance, applyRankTransition } from "./services/rankService.js"
 
 // 💚 Server start hote hi ek baar check kar lo Firebase sahi se juda hai ya nahi
@@ -3780,6 +3781,7 @@ app.get("/admin/nuke/preview", protect, allowRoles("admin"), async (req, res) =>
       commissionCount,
       withdrawalCount,
       requestCount,
+      royaltyCount,
     ] = await Promise.all([
       User.countDocuments({ role: { $ne: "admin" } }),
       Order.countDocuments({}),
@@ -3787,6 +3789,7 @@ app.get("/admin/nuke/preview", protect, allowRoles("admin"), async (req, res) =>
       Commission.countDocuments({}),
       mongoose.connection.db.collection("withdrawalrequests").countDocuments({}),
       UserRequest.countDocuments({}),
+      RoyaltyDistribution.countDocuments({}),
     ])
     res.json({
       users:       { count: userCount,       label: "Users (non-admin)" },
@@ -3795,6 +3798,7 @@ app.get("/admin/nuke/preview", protect, allowRoles("admin"), async (req, res) =>
       commissions: { count: commissionCount, label: "Commissions" },
       withdrawals: { count: withdrawalCount, label: "Withdrawal Requests" },
       requests:    { count: requestCount,    label: "User Requests" },
+      royalty:     { count: royaltyCount,    label: "Royalty Cycles" },
     })
   } catch (err) {
     res.status(500).json({ message: err.message })
@@ -3833,21 +3837,27 @@ app.post("/admin/nuke", protect, allowRoles("admin"), async (req, res) => {
       // ✅ FIX: User ke wallet fields bhi reset karo — Commission delete se
       // yeh fields User document mein stored hain, Commission collection mein nahi
       await User.updateMany(
-        { role: { $in: ["seller", "distributor"] } },
+        { role: { $in: ["user", "seller", "super_ds", "distributor"] } },
         {
           $set: {
-            totalPPCEarned:       0,
-            totalCoinEarned:      0,
-            totalWithdrawn:       0,
-            coinBalance:          0,
-            walletBalance:        0,
-            // Distributor wallets
-            distributorWallet:    0,
-            sellerWallet:         0,
-            // Seller wallets
-            sellerWalletAsSeller: 0,
-            userWalletAsSeller:   0,
-            totalPPCEarned:       0,
+            totalPPCEarned:        0,
+            totalCoinEarned:       0,
+            totalWithdrawn:        0,
+            coinBalance:           0,
+            walletBalance:         0,
+            distributorWallet:     0,
+            sellerWallet:          0,
+            sellerWalletAsSeller:  0,
+            userWalletAsSeller:    0,
+            drpWallet:             0,
+            totalDRPEarned:        0,
+            totalDRPWithdrawn:     0,
+            vendorWallet:          0,
+            totalVendorEarned:     0,
+            totalVendorWithdrawn:  0,
+            royaltyWallet:         0,
+            totalRoyaltyEarned:    0,
+            totalRoyaltyWithdrawn: 0,
           }
         }
       )
@@ -3860,6 +3870,10 @@ app.post("/admin/nuke", protect, allowRoles("admin"), async (req, res) => {
     if (targets.includes("requests")) {
       const r = await UserRequest.deleteMany({})
       results.requests = r.deletedCount
+    }
+    if (targets.includes("royalty") || targets.includes("commissions")) {
+      const rr = await resetRoyaltyState({ clearHistory: true, resetWallets: true })
+      results.royalty = rr.deletedHistoryCount
     }
 
     // ✅ Notifications bhi clear karo (hamesha — stale data na rahe)

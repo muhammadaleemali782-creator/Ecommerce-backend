@@ -11,6 +11,7 @@ import {
   checkAndRunWeeklyRankMaintenance,
   findNearestDistributor,
 } from "../services/rankService.js"
+import { hasMatchingRoleId } from "../utils/generateUserId.js"
 
 const router = express.Router()
 
@@ -283,13 +284,15 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
 
     if (rankLocked !== undefined) target.rankLocked = Boolean(rankLocked)
 
-    if (target.role === targetRole) {
+    const needsIdSync = !hasMatchingRoleId(target.name, targetRole)
+    if (target.role === targetRole && !needsIdSync) {
       if (rankLocked !== undefined) await target.save()
       return res.json({ success: true, user: target, message: "Rank & lock status updated" })
     }
 
     const rankOrder = { user: 1, seller: 2, super_ds: 3, distributor: 4 }
     const isDowngrade = rankOrder[targetRole] < rankOrder[target.role]
+    const prevName = target.name
     await applyRankTransition(target, targetRole, { isDowngrade })
 
     // Clear any pending upgrade requests or prior rejection cooldowns when Admin directly updates rank
@@ -314,7 +317,9 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin"), async (req, res)
     res.json({
       success: true,
       user: { _id: target._id, name: target.name, role: target.role, rankLocked: target.rankLocked, rankUpdatedAt: target.rankUpdatedAt },
-      message: `Rank updated to ${targetRole} (ID ${target.name} preserved)`,
+      message: prevName !== target.name
+        ? `Rank updated to ${targetRole} (ID: ${prevName} -> ${target.name})`
+        : `Rank updated to ${targetRole} (ID: ${target.name})`,
     })
   } catch (err) {
     console.error("Admin set-role error:", err)

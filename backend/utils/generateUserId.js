@@ -56,7 +56,8 @@ export const generateUserId = async (role, UserModel, parentName = null) => {
   let prefix = ""
   if (role === "digital_marketing") prefix = "DM"
   if (role === "distributor") prefix = "DB"
-  if (role === "seller" || role === "super_ds") prefix = "DS"
+  if (role === "seller") prefix = "DS"
+  if (role === "super_ds") prefix = "SDS"
   if (role === "user")        prefix = "US"
   if (!prefix) throw new Error(`Unknown role: ${role}`)
 
@@ -105,34 +106,28 @@ export const generateUserId = async (role, UserModel, parentName = null) => {
   ========================================= */
   if (role === "seller" || role === "super_ds") {
     const distPrefix = getDistributorPrefix(parentName)
-    const lockKey = distPrefix ? `DS:${distPrefix}` : "DS:global"
+    const lockKey = distPrefix ? `${prefix}:${distPrefix}` : `${prefix}:global`
 
     return withScopeLock(lockKey, async () => {
-      if (distPrefix) {
-        const existing = await UserModel.find({
-          name: { $regex: new RegExp(`^${distPrefix}/DS\\d+$`) }
-        }).select("name").lean()
+      const escDist = distPrefix ? distPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : ""
+      const nameRegex = distPrefix
+        ? new RegExp(`^${escDist}/${prefix}\\d+$`)
+        : new RegExp(`^${prefix}\\d+$`)
+      const extractRegex = new RegExp(`(?:^|/)${prefix}(\\d+)$`)
 
-        const usedNums = new Set()
-        existing.forEach(u => {
-          const match = u.name.match(/DS(\d+)$/)
-          if (match) usedNums.add(parseInt(match[1], 10))
-        })
+      const existing = await UserModel.find({
+        name: { $regex: nameRegex }
+      }).select("name").lean()
 
-        return reserveNext("DS", usedNums, n => `${distPrefix}/DS${String(n).padStart(3, "0")}`)
-      } else {
-        const existing = await UserModel.find({
-          name: { $regex: /^DS\d+$/ }
-        }).select("name").lean()
+      const usedNums = new Set()
+      existing.forEach(u => {
+        const match = u.name.match(extractRegex)
+        if (match) usedNums.add(parseInt(match[1], 10))
+      })
 
-        const usedNums = new Set()
-        existing.forEach(u => {
-          const match = u.name.match(/^DS(\d+)$/)
-          if (match) usedNums.add(parseInt(match[1], 10))
-        })
-
-        return reserveNext("DS", usedNums, n => `DS${String(n).padStart(3, "0")}`)
-      }
+      return reserveNext(prefix, usedNums, n =>
+        distPrefix ? `${distPrefix}/${prefix}${String(n).padStart(3, "0")}` : `${prefix}${String(n).padStart(3, "0")}`
+      )
     })
   }
 
@@ -195,11 +190,23 @@ function getDistributorPrefix(parentName) {
    "DB001"              → "DB001"         (no seller, use dist)
    null                 → null
 ============================================= */
+export const hasMatchingRoleId = (name, role) => {
+  const val = String(name || "").trim()
+  if (!val) return false
+  if (role === "admin") return true
+  if (role === "digital_marketing") return /^DM\d+$/.test(val)
+  if (role === "distributor") return /^DB\d+$/.test(val)
+  if (role === "super_ds") return /^(?:DB\d+\/)?SDS\d+$/.test(val)
+  if (role === "seller") return /^(?:DB\d+\/)?DS\d+$/.test(val)
+  if (role === "user") return /(?:^|\/)US\d+$/.test(val)
+  return false
+}
+
 function getSellerPrefix(parentName) {
   if (!parentName) return null
   const parts = parentName.split("/")
-  // Find up to and including DS part
-  const dsIdx = parts.findIndex(p => p.startsWith("DS"))
+  // Find up to and including DS / SDS part
+  const dsIdx = parts.findIndex(p => p.startsWith("SDS") || p.startsWith("DS"))
   if (dsIdx !== -1) {
     return parts.slice(0, dsIdx + 1).join("/")
   }
