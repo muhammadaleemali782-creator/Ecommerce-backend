@@ -400,6 +400,10 @@ router.put("/change-seller/:id", protect, allowRoles("admin"), async (req, res) 
               const rupeeAmt = Number(comm.rupeeValue || comm.amount || 0)
               recipient.drpWallet = Math.max(0, (recipient.drpWallet || 0) - rupeeAmt)
               recipient.totalDRPEarned = Math.max(0, (recipient.totalDRPEarned || 0) - rupeeAmt)
+            } else if (comm.commissionType === "company_ppc") {
+              const rupeeAmt = Number(comm.rupeeValue || comm.amount || 0)
+              recipient.companyWallet = Math.max(0, (recipient.companyWallet || 0) - rupeeAmt)
+              recipient.totalCompanyPPCEarned = Math.max(0, (recipient.totalCompanyPPCEarned || 0) - rupeeAmt)
             } else {
               const ppc = Number(comm.ppcCount || 0)
               if (comm.walletType === "userWallet") {

@@ -269,7 +269,7 @@ router.post("/update", auth, allowRoles("admin"), async (req, res) => {
 router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin"), async (req, res) => {
   try {
     const targetUserId = req.user.id
-    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet totalPPCEarned totalDRPEarned totalVendorEarned")
+    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet companyWallet totalPPCEarned totalDRPEarned totalVendorEarned totalCompanyPPCEarned")
 
     const query = { toUser: targetUserId, status: { $ne: "rejected" } }
     
@@ -309,9 +309,11 @@ router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "use
         drpWallet: userDoc.drpWallet || 0,
         vendorWallet: userDoc.vendorWallet || 0,
         royaltyWallet: userDoc.royaltyWallet || 0,
+        companyWallet: userDoc.companyWallet || 0,
         totalPPCEarned: userDoc.totalPPCEarned || 0,
         totalDRPEarned: userDoc.totalDRPEarned || 0,
-        totalVendorEarned: userDoc.totalVendorEarned || 0
+        totalVendorEarned: userDoc.totalVendorEarned || 0,
+        totalCompanyPPCEarned: userDoc.totalCompanyPPCEarned || 0
       },
       totalCount: records.length,
       ledger: records.map(r => ({
@@ -352,7 +354,7 @@ router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "use
 router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
   try {
     const targetUserId = req.params.userId
-    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet totalPPCEarned totalDRPEarned totalVendorEarned")
+    const userDoc = await User.findById(targetUserId).select("name fullName role distributorWallet sellerWallet userWalletAsSeller sellerWalletAsSeller drpWallet vendorWallet royaltyWallet companyWallet totalPPCEarned totalDRPEarned totalVendorEarned totalCompanyPPCEarned")
     if (!userDoc) {
       return res.status(404).json({ success: false, message: "User not found" })
     }
@@ -393,9 +395,11 @@ router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
         drpWallet: userDoc.drpWallet || 0,
         vendorWallet: userDoc.vendorWallet || 0,
         royaltyWallet: userDoc.royaltyWallet || 0,
+        companyWallet: userDoc.companyWallet || 0,
         totalPPCEarned: userDoc.totalPPCEarned || 0,
         totalDRPEarned: userDoc.totalDRPEarned || 0,
-        totalVendorEarned: userDoc.totalVendorEarned || 0
+        totalVendorEarned: userDoc.totalVendorEarned || 0,
+        totalCompanyPPCEarned: userDoc.totalCompanyPPCEarned || 0
       },
       totalCount: records.length,
       ledger: records.map(r => ({

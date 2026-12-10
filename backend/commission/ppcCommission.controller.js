@@ -480,6 +480,12 @@ export const createPPCCommissionFromOrder = async (order) => {
     const slot2Pct = isEqual3 ? 33.33 : Number(distRates.parent ?? 33.33)
     const slot3Pct = isEqual3 ? 33.34 : Number(distRates.distributor ?? 33.33)
 
+    const slot1PPC = Math.round((isEqual3 ? totalPPC / 3 : totalPPC * (slot1Pct / 100)) * 100) / 100
+    const slot2PPC = Math.round((isEqual3 ? totalPPC / 3 : totalPPC * (slot2Pct / 100)) * 100) / 100
+    const slot3PPC = isEqual3
+      ? Math.max(0, Math.round((totalPPC - slot1PPC - slot2PPC) * 100) / 100)
+      : Math.round(totalPPC * (slot3Pct / 100) * 100) / 100
+
     const slot1Rupees = isEqual3
       ? Math.round((poolRupees / 3) * 100) / 100
       : Math.round(poolRupees * (slot1Pct / 100) * 100) / 100
@@ -491,8 +497,11 @@ export const createPPCCommissionFromOrder = async (order) => {
       : Math.round(poolRupees * (slot3Pct / 100) * 100) / 100
 
     let cachedCompanyAcc = undefined
-    const creditCompanySlot = async (positionType, pct, rupees, level) => {
+    const creditCompanySlot = async (positionType, pct, rupees, level, slotPPC = null) => {
       if (rupees <= 0) return
+      const companySlotPPC = slotPPC !== null
+        ? slotPPC
+        : Math.round(totalPPC * (pct / 100) * 100) / 100
       if (cachedCompanyAcc === undefined) {
         const list = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id name fullName").limit(1).lean()
         cachedCompanyAcc = list?.[0] || null
@@ -503,7 +512,7 @@ export const createPPCCommissionFromOrder = async (order) => {
         fromUser:        order.userId || order.sellerId,
         toUser:          cachedCompanyAcc._id,
         orderId:         order._id,
-        ppcCount:        totalPPC,
+        ppcCount:        companySlotPPC,
         ppcBaseRate:     ppcRate,
         positionType,
         percentageShare: pct,
@@ -552,7 +561,7 @@ export const createPPCCommissionFromOrder = async (order) => {
         console.log(`✅ Direct Super DS #1 ${directSuperDS.name} → ${totalPPC} PPC (${slot1Pct}% = ₹${slot1Rupees})`)
       }
     } else if (slot1Rupees > 0) {
-      await creditCompanySlot("company_direct", slot1Pct, slot1Rupees, 1)
+      await creditCompanySlot("company_direct", slot1Pct, slot1Rupees, 1, slot1PPC)
     }
 
     // B) 2nd Closest Super DS share (Slot 2) or Company Account if missing
@@ -586,7 +595,7 @@ export const createPPCCommissionFromOrder = async (order) => {
         console.log(`✅ Super DS #2 ${parentSuperDS.name} → ${totalPPC} PPC (${slot2Pct}% = ₹${slot2Rupees})`)
       }
     } else if (slot2Rupees > 0) {
-      await creditCompanySlot("company_parent", slot2Pct, slot2Rupees, 2)
+      await creditCompanySlot("company_parent", slot2Pct, slot2Rupees, 2, slot2PPC)
     }
 
     // C) Distributor share (Slot 3) or Company Account if missing
@@ -632,7 +641,7 @@ export const createPPCCommissionFromOrder = async (order) => {
         console.log(`✅ Distributor ${distributor.name} → ${totalPPC} PPC (${slot3Pct}% = ₹${slot3Rupees})`)
       }
     } else if (slot3Rupees > 0) {
-      await creditCompanySlot("company_distributor", slot3Pct, slot3Rupees, 3)
+      await creditCompanySlot("company_distributor", slot3Pct, slot3Rupees, 3, slot3PPC)
     }
 
     console.log("🎉 COMMISSION ENGINE COMPLETE")
