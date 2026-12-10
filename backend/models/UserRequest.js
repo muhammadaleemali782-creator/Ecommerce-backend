@@ -142,6 +142,22 @@ const requestSchema = new mongoose.Schema({
     default: null
   },
 
+  decidedById: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    default: null
+  },
+
+  decidedByName: {
+    type: String,
+    default: ""
+  },
+
+  decidedByRole: {
+    type: String,
+    default: ""
+  },
+
   /* ================= SINGLE-ID RANK UPGRADE / VENDOR FIELDS ================= */
   targetRole: {
     type: String,

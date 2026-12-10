@@ -19,6 +19,8 @@ const { default: Commission } = await mod("commission/commission.model.js")
 const { default: PPCSettings } = await mod("models/PPCSettings.js")
 const { default: Notification } = await mod("models/Notification.js")
 const { default: AuditLog } = await mod("models/AuditLog.js")
+const { default: RoyaltyPool } = await mod("models/RoyaltyPool.js")
+const { buildFullAuditHistory } = await mod("services/historyService.js")
 const { generateUserId, hasMatchingRoleId } = await mod("utils/generateUserId.js")
 
 const { default: vendorRoutes } = await mod("routes/vendor.routes.js")
@@ -208,6 +210,26 @@ const run = async () => {
     assert(vCheck.vendorWallet === 800 && vCheck.totalVendorEarned === 800, `Expected vendorWallet=800 after Admin Final Approval, got ${vCheck.vendorWallet}`)
     console.log("   OK: 4-Stage Order Approval & Vendor Wallet Payout (Rs.800) verified!")
 
+    console.log("6. Testing Semi-Admin Ledger Access & Admin Audit History Sync...")
+    const semiLedgerSelf = await reqJson(baseUrl, "GET", "/api/ppc-settings/ledger", tokSemi)
+    assert(semiLedgerSelf.status === 200, `Semi-Admin own ledger failed (${semiLedgerSelf.status})`)
+    const semiLedgerTarget = await reqJson(baseUrl, "GET", `/api/ppc-settings/ledger/${custReal._id}`, tokSemi)
+    assert(semiLedgerTarget.status === 200, `Semi-Admin member ledger failed (${semiLedgerTarget.status})`)
+
+    const hist = await buildFullAuditHistory({ limit: 200 })
+    const semiHistEvents = hist.events.filter(
+      e => e.actorType === "semi_admin" && String(e.actorName || "").includes(semiDoc.name)
+    )
+    const actionsSeen = new Set(semiHistEvents.map(e => e.action))
+    assert(
+      actionsSeen.has("vendor_product_approved") &&
+      actionsSeen.has("ppc_settings_updated") &&
+      actionsSeen.has("admin_set_role"),
+      `Missing Semi-Admin actions in Admin Audit History! Saw: ${[...actionsSeen].join(", ")}`
+    )
+    assert(hist.summary?.semiAdminEvents >= 3, `Expected summary.semiAdminEvents >= 3, got ${hist.summary?.semiAdminEvents}`)
+    console.log("   OK: Semi-Admin actions synced in Admin Audit History:", [...actionsSeen].join(", "))
+
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {
     if (createdOrderIds.length) {
@@ -217,6 +239,7 @@ const run = async () => {
       await Order.deleteMany({ _id: { $in: createdOrderIds } })
     }
     if (createdProductIds.length) {
+      await AuditLog.deleteMany({ refId: { $in: createdProductIds } })
       await Product.deleteMany({ _id: { $in: createdProductIds } })
     }
     if (createdUserIds.length) {

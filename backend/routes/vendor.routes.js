@@ -9,6 +9,7 @@ import User from "../models/User.js"
 import UserRequest from "../models/UserRequest.js"
 import PPCSettings from "../models/PPCSettings.js"
 import Commission from "../commission/commission.model.js"
+import { logAudit, actorIdentity } from "../models/AuditLog.js"
 import { createNotif, notifyNewUserRequest } from "../utils/notifHelper.js"
 
 const router = express.Router()
@@ -95,7 +96,7 @@ router.post("/request-access", protect, async (req, res) => {
     })
 
     try {
-      const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+      const admins = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id").lean()
       await notifyNewUserRequest({
         request: reqDoc,
         requesterName: user.name,
@@ -151,7 +152,7 @@ router.post("/products", protect, requireVendorOrAdmin, upload.single("image"), 
     })
 
     try {
-      const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+      const admins = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id").lean()
       for (const a of admins) {
         await createNotif(
           a._id,
@@ -280,6 +281,7 @@ router.put("/admin/review/:id", protect, allowRoles("admin", "semi_admin"), asyn
       return res.status(400).json({ success: false, message: "Action must be 'approve' or 'reject'" })
     }
 
+    const actor = actorIdentity(req.user)
     product.reviewedBy = req.user.id
     product.reviewedAt = new Date()
     product.vendorNote = vendorNote !== undefined ? String(vendorNote).trim() : product.vendorNote
@@ -289,12 +291,25 @@ router.put("/admin/review/:id", protect, allowRoles("admin", "semi_admin"), asyn
       product.isActive = false
       await product.save()
 
+      await logAudit({
+        category: "system",
+        action: "vendor_product_rejected",
+        summary: `${actor.actorName} rejected vendor product "${product.title}"${product.vendorNote ? ` (${product.vendorNote})` : ""}`,
+        status: "rejected",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: product.vendorId,
+        refModel: "Product",
+        refId: product._id,
+      })
+
       try {
         await createNotif(
           product.vendorId,
           "rejected",
           `❌ Aapka vendor product "${product.title}" reject ho gaya hai.${product.vendorNote ? ` Reason: ${product.vendorNote}` : ""}`,
-          { senderName: "Admin", senderRole: "admin", targetPage: "vendor-panel" }
+          { senderName: actor.actorName, senderRole: actor.actorType, targetPage: "vendor-panel" }
         )
       } catch (ne) { /* ignore */ }
 
@@ -328,6 +343,22 @@ router.put("/admin/review/:id", protect, allowRoles("admin", "semi_admin"), asyn
     product.isActive = true
     await product.save()
 
+    await logAudit({
+      category: "system",
+      action: "vendor_product_approved",
+      summary: `${actor.actorName} approved & published vendor product "${product.title}" (Vendor Base Rs.${base} -> Store Rs.${product.price})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: product.vendorId,
+      amountRupees: Number(product.price || 0),
+      amountPPC: Number(product.ppcReward ?? 1),
+      refModel: "Product",
+      refId: product._id,
+      after: { vendorStatus: "approved", price: product.price, vendorBasePrice: base, ppcReward: product.ppcReward },
+    })
+
     // Assign approved vendor product to store users (default all if assignAllUsers requested)
     try {
       const assignAll = assignAllUsers === true || assignAllUsers === "true" || assignAllUsers === undefined
@@ -354,7 +385,7 @@ router.put("/admin/review/:id", protect, allowRoles("admin", "semi_admin"), asyn
         product.vendorId,
         "general",
         `✅ Aapka product "${product.title}" approve hokar store par ₹${product.price} me live ho gaya hai! Har sale par aapko aapka base price ₹${base} milega.`,
-        { senderName: "Admin", senderRole: "admin", targetPage: "vendor-panel" }
+        { senderName: actor.actorName, senderRole: actor.actorType, targetPage: "vendor-panel" }
       )
     } catch (ne) { /* ignore */ }
 

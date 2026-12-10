@@ -5,7 +5,7 @@ import allowRoles from "../middleware/allowRoles.js"
 import User from "../models/User.js"
 import Commission from "../commission/commission.model.js"
 import { provisionMailbox } from "../services/mailServerClient.js"
-import { logAudit } from "../models/AuditLog.js"
+import { logAudit, actorIdentity } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -38,7 +38,7 @@ CREATE SELLER / DISTRIBUTOR BY PARENT
 router.post(
   "/create-seller",
   auth,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
       console.log("👤 Create seller by:", req.user?.id)
@@ -90,14 +90,15 @@ router.post(
 
       console.log("✅ Seller created:", seller.email)
 
+      const actor = actorIdentity(req.user)
       await logAudit({
         category: "account",
         action: "seller_created_by_admin",
-        summary: `Admin directly created DS (${seller.fullName || seller.name} / ${seller.name})`,
+        summary: `${actor.actorName} directly created DS (${seller.fullName || seller.name} / ${seller.name})`,
         status: "approved",
-        actorType: "admin",
-        actorId: req.user.id,
-        actorName: req.user.name || "Admin",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
         targetUserId: seller._id,
         targetUserName: seller.name,
         refModel: "User",
@@ -144,7 +145,7 @@ router.get("/tree", auth, async (req, res) => {
         }))
 
     /* ================= ADMIN ================= */
-    if (req.user.role === "admin") {
+    if (["admin", "semi_admin"].includes(req.user.role)) {
       console.log("👉 Admin full tree")
       const adminUser = users.find(u => u.role === "admin")
       const adminId = adminUser ? String(adminUser._id) : null
@@ -280,7 +281,7 @@ ADMIN → ALL USERS WALLET
 router.get(
   "/wallet/all",
   auth,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
       const users = await User.find()
@@ -371,6 +372,21 @@ router.put("/admin/update/:id", auth, allowRoles("admin", "semi_admin"), async (
     ).select("name fullName email role phone address")
 
     if (!user) return res.status(404).json({ msg: "User not found" })
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "account",
+      action: "user_profile_updated",
+      summary: `${actor.actorName} updated profile for ${user.fullName || user.name} (${user.name})`,
+      status: "info",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: user._id,
+      targetUserName: user.name,
+      refModel: "User",
+      refId: user._id,
+      after: updateData,
+    })
     res.json({ success: true, user })
   } catch (err) {
     res.status(500).json({ msg: err.message })

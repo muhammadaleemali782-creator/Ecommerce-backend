@@ -54,7 +54,7 @@ export const buildFullAuditHistory = async ({ limit = 500 } = {}) => {
       .limit(300)
       .lean(),
     RoyaltyDistribution.find({})
-      .populate("disbursedBy", "name fullName")
+      .populate("disbursedBy", "name fullName role")
       .sort({ createdAt: -1 })
       .limit(100)
       .lean(),
@@ -134,8 +134,8 @@ export const buildFullAuditHistory = async ({ limit = 500 } = {}) => {
         ? `${r.name} (${r.createdUserName || r.requestedBy?.name || ""}) Rank Upgrade -> ${r.targetRole} (${r.status})`
         : `${r.name} (${r.type}) Request ${r.status}`,
       status: r.status === "approved" ? "approved" : "rejected",
-      actorType: "admin",
-      actorName: r.distributorDecisionBy ? `Admin (via Dist ${r.distributorDecisionBy.name})` : "Admin",
+      actorType: r.decidedByRole || "admin",
+      actorName: r.decidedByName || (r.distributorDecisionBy ? `Admin (via Dist ${r.distributorDecisionBy.name})` : "Admin"),
       targetUserName: r.createdUserName || r.requestedBy?.name || r.name || "",
       targetEmail: r.createdUserEmail || r.email || "",
       amountRupees: Number(r.qualifyingOrderId?.total || 0),
@@ -258,8 +258,10 @@ export const buildFullAuditHistory = async ({ limit = 500 } = {}) => {
         action: "royalty_disbursed",
         summary: `Royalty Pool Disbursed (${rd.cycleLabel || "Cycle"}) to ${rd.distributorsCount || 0} distributors`,
         status: "approved",
-        actorType: rd.disbursedBy ? "admin" : "system",
-        actorName: rd.disbursedBy?.name || "Auto Scheduler",
+        actorType: rd.disbursedBy?.role || (rd.disbursedBy ? "admin" : "system"),
+        actorName: rd.disbursedBy
+          ? `${rd.disbursedBy.role === "semi_admin" ? "Semi-Admin" : "Admin"} (${rd.disbursedBy.name || ""})`
+          : "Auto Scheduler",
         targetUserName: "Distributors",
         amountRupees: Number(rd.poolRupees || 0),
         amountPPC: Number(rd.poolPPC || 0),
@@ -493,6 +495,8 @@ export const buildFullAuditHistory = async ({ limit = 500 } = {}) => {
       rankEvents: events.filter(e => e.category === "rank" || e.category === "account").length,
       moneyEvents: events.filter(e => e.category === "money").length,
       orderEvents: events.filter(e => e.category === "order").length,
+      systemEvents: events.filter(e => e.category === "system").length,
+      semiAdminEvents: events.filter(e => e.actorType === "semi_admin").length,
       dbEvents: events.filter(e => e.category === "db_change" || e.actorType === "ai_or_db_script").length,
     },
   }

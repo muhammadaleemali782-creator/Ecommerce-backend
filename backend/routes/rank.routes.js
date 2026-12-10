@@ -4,7 +4,7 @@ import allowRoles from "../middleware/allowRoles.js"
 import User from "../models/User.js"
 import UserRequest from "../models/UserRequest.js"
 import PPCSettings from "../models/PPCSettings.js"
-import { logAudit } from "../models/AuditLog.js"
+import { logAudit, actorIdentity } from "../models/AuditLog.js"
 import { notifyNewUserRequest, createNotif } from "../utils/notifHelper.js"
 import {
   getRankStatus,
@@ -106,7 +106,7 @@ router.post("/request-upgrade", protect, async (req, res) => {
           { senderName: user.name, senderRole: user.role, targetPage: "dashboard" }
         )
       } else {
-        const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean()
+        const admins = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id").lean()
         await notifyNewUserRequest({
           request: newReq,
           requesterName: user.name,
@@ -202,7 +202,7 @@ router.post("/distributor-approve/:id", protect, allowRoles("distributor"), asyn
 
     try {
       const [admins, distDoc, requester] = await Promise.all([
-        User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id").lean(),
+        User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id").lean(),
         User.findById(req.user.id).select("name fullName").lean(),
         User.findById(reqDoc.requestedBy).select("name role").lean(),
       ])
@@ -278,9 +278,20 @@ router.post("/distributor-reject/:id", protect, allowRoles("distributor"), async
 })
 
 /* ── POST /api/rank/admin/run-weekly-check — Admin manually triggers weekly maintenance check ── */
-router.post("/admin/run-weekly-check", protect, allowRoles("admin"), async (req, res) => {
+router.post("/admin/run-weekly-check", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const result = await checkAndRunWeeklyRankMaintenance({ force: Boolean(req.body?.force) })
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "rank",
+      action: "weekly_rank_check_triggered",
+      summary: `${actor.actorName} ran weekly rank check (checked: ${result?.checked || 0}, maintained: ${result?.maintained || 0}, demoted: ${result?.demoted || 0})`,
+      status: "info",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      meta: result,
+    })
     res.json({ success: true, ...result })
   } catch (err) {
     console.error("Manual weekly check error:", err)
@@ -316,14 +327,15 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin", "semi_admin"), as
     const prevName = target.name
     await applyRankTransition(target, targetRole, { isDowngrade })
 
+    const actor = actorIdentity(req.user)
     await logAudit({
       category: "rank",
       action: "admin_set_role",
-      summary: `Admin manually changed ${target.fullName || prevName} (${prevName} -> ${target.name}): ${prevRole} -> ${targetRole}${rankLocked !== undefined ? (target.rankLocked ? " [Locked]" : " [Unlocked]") : ""}`,
+      summary: `${actor.actorName} manually changed ${target.fullName || prevName} (${prevName} -> ${target.name}): ${prevRole} -> ${targetRole}${rankLocked !== undefined ? (target.rankLocked ? " [Locked]" : " [Unlocked]") : ""}`,
       status: "approved",
-      actorType: "admin",
-      actorId: req.user.id,
-      actorName: req.user.name || "Admin",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
       targetUserId: target._id,
       targetUserName: target.name,
       refModel: "User",
@@ -347,7 +359,7 @@ router.put("/admin/set-role/:id", protect, allowRoles("admin", "semi_admin"), as
         target._id,
         "general",
         `🛡️ Admin ne aapki ID (${target.name}) ka rank "${targetRole === "seller" ? "Direct Seller (DS)" : targetRole}" par update kar diya hai.`,
-        { senderName: "Admin", senderRole: "admin", targetPage: "ppc-wallet" }
+        { senderName: actor.actorName, senderRole: actor.actorType, targetPage: "ppc-wallet" }
       )
     } catch (ne) { /* ignore notif fail */ }
 

@@ -11,7 +11,7 @@ import { checkAndRunScheduledPayout } from "./services/salaryPayoutService.js"
 import { checkAndAutoDisburseRoyalty, resetRoyaltyState } from "./routes/royalty.routes.js"
 import { RoyaltyDistribution } from "./models/RoyaltyPool.js"
 import { checkAndRunWeeklyRankMaintenance, applyRankTransition, getUpgradeRequirement, calculateOrderPPC } from "./services/rankService.js"
-import AuditLog, { logAudit } from "./models/AuditLog.js"
+import AuditLog, { logAudit, actorIdentity } from "./models/AuditLog.js"
 import { buildFullAuditHistory } from "./services/historyService.js"
 
 // 💚 Server start hote hi ek baar check kar lo Firebase sahi se juda hai ya nahi
@@ -782,15 +782,32 @@ app.post("/api/auth/educa-sso", async (req, res) => {
 /*=========================================================
             Admin Unlock Security Lock
 ==========================================================*/
-app.put("/admin/unlock-security/:id", protect, allowRoles("admin"), async (req, res) => {
+app.put("/admin/unlock-security/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const user = await User.findById(req.params.id)
     if (!user) return res.status(404).json({ success: false, message: "User not found" })
+    if (req.user.role === "semi_admin" && ["admin", "semi_admin"].includes(user.role)) {
+      return res.status(403).json({ success: false, message: "Semi-Admin cannot modify Admin accounts" })
+    }
     user.failedLoginAttempts = 0
     user.lockUntil = null
     user.isDormantLocked = false
     user.isBlocked = false
     await user.save()
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "account",
+      action: "security_unlocked",
+      summary: `${actor.actorName} unlocked security lock for ${user.fullName || user.name} (${user.name})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: user._id,
+      targetUserName: user.name,
+      refModel: "User",
+      refId: user._id,
+    })
     console.log(`🔓 Security lock reset for: ${user.email}`)
     res.json({ success: true, message: "Account security lock cleared" })
   } catch (err) {
@@ -1013,7 +1030,7 @@ app.post("/requests/create", protect, async (req, res) => {
       console.log("🔔 [DEBUG] Notification block start. req.user:", req.user)
       const requester = await User.findById(req.user.id).select("name role")
       console.log("🔔 [DEBUG] requester found:", requester)
-      const admins     = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id")
+      const admins     = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id")
       console.log("🔔 [DEBUG] admins found:", admins.length, admins.map(a => a._id))
       const adminIds   = admins.map(a => a._id)
       await notifyNewUserRequest({
@@ -1157,7 +1174,7 @@ app.post("/requests/public-create", async (req, res) => {
 
     // Notify Admins
     try {
-      const admins = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id")
+      const admins = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id")
       const adminIds = admins.map(a => a._id)
       await notifyNewUserRequest({
         request,
@@ -1733,7 +1750,7 @@ app.post(
 app.put(
   "/admin/update-product/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   upload.single("image"),
   async (req, res) => {
     try {
@@ -1743,6 +1760,11 @@ app.put(
       const product = await Product.findById(productId)
       if (!product) {
         return res.status(404).json({ message: "Product not found" })
+      }
+      if (req.user.role === "semi_admin" && !product.vendorId) {
+        return res.status(403).json({
+          message: "Semi-Admin sirf Vendor requested products ko hi edit/update kar sakta hai"
+        })
       }
 
       if (title !== undefined && String(title).trim() !== "") {
@@ -1793,6 +1815,22 @@ app.put(
       }
 
       await product.save()
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "system",
+        action: "product_updated",
+        summary: `${actor.actorName} updated product "${product.title}" (Price Rs.${product.price}, PPC=${product.ppcReward ?? 1})`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: product.vendorId || null,
+        amountRupees: Number(product.price || 0),
+        amountPPC: Number(product.ppcReward ?? 1),
+        refModel: "Product",
+        refId: product._id,
+        after: { title: product.title, price: product.price, ppcReward: product.ppcReward, drpType: product.drpType, drpValue: product.drpValue },
+      })
       publicProductsCache.expiresAt = 0
 
       console.log("✅ PRODUCT UPDATED:", product.title, `(₹${product.price})`)
@@ -1816,10 +1854,15 @@ app.put(
 app.delete(
   "/admin/delete-product/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
 
     const productId = req.params.id
+    const prod = await Product.findById(productId).select("vendorId title price").lean()
+    if (!prod) return res.status(404).json({ message: "Product not found" })
+    if (req.user.role === "semi_admin" && !prod.vendorId) {
+      return res.status(403).json({ message: "Semi-Admin sirf Vendor requested products hi delete kar sakta hai" })
+    }
 
     await Product.findByIdAndDelete(productId)
     publicProductsCache.expiresAt = 0
@@ -1828,6 +1871,20 @@ app.delete(
       {},
       { $pull: { assignedProducts: productId } }
     )
+
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "system",
+      action: "product_deleted",
+      summary: `${actor.actorName} deleted product "${prod.title}" (Price Rs.${prod.price || 0})`,
+      status: "info",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: prod.vendorId || null,
+      refModel: "Product",
+      refId: prod._id,
+    })
 
     res.json({ success: true })
   }
@@ -1839,15 +1896,33 @@ app.delete(
 app.put(
   "/admin/remove-product-users/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
 
     const { userIds } = req.body
+    const prod = await Product.findById(req.params.id).select("vendorId title").lean()
+    if (!prod) return res.status(404).json({ message: "Product not found" })
+    if (req.user.role === "semi_admin" && !prod.vendorId) {
+      return res.status(403).json({ message: "Semi-Admin sirf Vendor requested products assign/revoke kar sakta hai" })
+    }
 
     await User.updateMany(
       { _id: { $in: userIds } },
       { $pull: { assignedProducts: req.params.id } }
     )
+
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "system",
+      action: "product_users_removed",
+      summary: `${actor.actorName} removed product "${prod.title}" from ${Array.isArray(userIds) ? userIds.length : 0} user(s)`,
+      status: "info",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      refModel: "Product",
+      refId: prod._id,
+    })
 
     res.json({ success: true })
   }
@@ -1859,7 +1934,7 @@ app.put(
 app.put(
   "/admin/add-product-users/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
       const productId = req.params.id
@@ -1869,10 +1944,29 @@ app.put(
         return res.status(400).json({ message: "userIds array required" })
       }
 
+      const prod = await Product.findById(productId).select("vendorId title").lean()
+      if (!prod) return res.status(404).json({ message: "Product not found" })
+      if (req.user.role === "semi_admin" && !prod.vendorId) {
+        return res.status(403).json({ message: "Semi-Admin sirf Vendor requested products hi users ko assign kar sakta hai" })
+      }
+
       await User.updateMany(
         { _id: { $in: userIds } },
         { $addToSet: { assignedProducts: new mongoose.Types.ObjectId(productId) } }
       )
+
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "system",
+        action: "product_users_added",
+        summary: `${actor.actorName} assigned product "${prod.title}" to ${userIds.length} user(s)`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        refModel: "Product",
+        refId: prod._id,
+      })
 
       return res.json({
         success: true,
@@ -1923,7 +2017,7 @@ app.post(
       let parentName = null
       if (actualParentId) {
         const parentUser = await User.findById(actualParentId).select("name role").lean()
-        if (parentUser && parentUser.role !== "admin") {
+        if (parentUser && !["admin", "semi_admin"].includes(parentUser.role)) {
           parentName = parentUser.name
         }
       }
@@ -1973,14 +2067,15 @@ app.post(
         console.warn("Mailbox provisioning notice:", mailErr.message)
       }
 
+      const actor = actorIdentity(req.user)
       await logAudit({
         category: "account",
-        action: req.user.role === "admin" ? "user_created_by_admin" : "member_created",
-        summary: `${req.user.role === "admin" ? "Admin" : req.user.name} created ${newUser.role} account: ${newUser.fullName || newUser.name} (${newUser.name})`,
+        action: ["admin", "semi_admin"].includes(req.user.role) ? "user_created_by_admin" : "member_created",
+        summary: `${actor.actorName} created ${newUser.role} account: ${newUser.fullName || newUser.name} (${newUser.name})`,
         status: "approved",
-        actorType: req.user.role === "admin" ? "admin" : req.user.role,
-        actorId: req.user.id,
-        actorName: req.user.name || req.user.role,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
         targetUserId: newUser._id,
         targetUserName: newUser.name,
         refModel: "User",
@@ -2063,6 +2158,27 @@ app.put(
 
       await target.save()
 
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "account",
+        action: "user_permissions_updated",
+        summary: `${actor.actorName} updated permissions for ${target.fullName || target.name} (${target.name})`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: target._id,
+        targetUserName: target.name,
+        refModel: "User",
+        refId: target._id,
+        after: {
+          isVendor: target.isVendor,
+          canCreateUsers: target.canCreateUsers,
+          canCreateDS: target.canCreateDS,
+          rankLocked: target.rankLocked,
+        },
+      })
+
       return res.json({
         success: true,
         user: {
@@ -2118,11 +2234,26 @@ app.put(
       if (user.isBlocked)
         return res.status(400).json({ message: "User already blocked" })
 
+      const actor = actorIdentity(req.user)
       user.isBlocked = true
-      user.blockedReason = req.body?.reason || "Blocked by admin"
+      user.blockedReason = req.body?.reason || `Blocked by ${actor.roleLabel}`
       user.blockedAt = new Date()
 
       await user.save()
+      await logAudit({
+        category: "account",
+        action: "user_blocked",
+        summary: `${actor.actorName} blocked user ${user.fullName || user.name} (${user.name})`,
+        status: "rejected",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: user._id,
+        targetUserName: user.name,
+        refModel: "User",
+        refId: user._id,
+        after: { isBlocked: true, reason: user.blockedReason },
+      })
 
       // 📧 Also delete user from EDUCA Mailbox so they cannot log in there
       try {
@@ -2155,7 +2286,7 @@ app.put(
 app.put(
   "/admin/reset-password/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
 
@@ -2175,6 +2306,12 @@ app.put(
         })
       }
 
+      if (req.user.role === "semi_admin" && ["admin", "semi_admin"].includes(user.role)) {
+        return res.status(403).json({
+          message: "Semi-Admin cannot reset password for Admin accounts"
+        })
+      }
+
       /* 🔥 TEMP PASSWORD GENERATE */
       const tempPassword = crypto.randomBytes(4).toString("hex")
 
@@ -2184,6 +2321,20 @@ app.put(
       user.mustChangePassword = true
 
       await user.save()
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "account",
+        action: "password_reset_by_admin",
+        summary: `${actor.actorName} reset password for ${user.fullName || user.name} (${user.name})`,
+        status: "info",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: user._id,
+        targetUserName: user.name,
+        refModel: "User",
+        refId: user._id,
+      })
 
       // 📧 Sync new temp password to EDUCA Mail
       try {
@@ -2219,7 +2370,7 @@ app.put(
 app.post(
   "/requests/approve-reset/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
 
@@ -2231,10 +2382,25 @@ app.post(
         })
       }
 
+      const actor = actorIdentity(req.user)
       request.status = "approved"
       request.approvedAt = new Date()
+      request.decidedById = actor.actorId
+      request.decidedByName = actor.actorName
+      request.decidedByRole = actor.actorType
 
       await request.save()
+      await logAudit({
+        category: "account",
+        action: "password_reset_approved",
+        summary: `${actor.actorName} approved password reset request for ${request.name || request.email}`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        refModel: "UserRequest",
+        refId: request._id,
+      })
 
       console.log("✅ Password reset request approved")
 
@@ -2285,6 +2451,21 @@ app.put(
       user.blockedAt = null
 
       await user.save()
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "account",
+        action: "user_unblocked",
+        summary: `${actor.actorName} unblocked user ${user.fullName || user.name} (${user.name})`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: user._id,
+        targetUserName: user.name,
+        refModel: "User",
+        refId: user._id,
+        after: { isBlocked: false },
+      })
 
       return res.json({
         success: true,
@@ -2312,7 +2493,7 @@ app.put(
 app.delete(
   "/admin/delete-user/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
 
@@ -2322,12 +2503,15 @@ app.delete(
         return res.status(400).json({ message: "Invalid user id" })
 
       if (String(req.user.id) === String(id))
-        return res.status(400).json({ message: "Admin cannot delete self" })
+        return res.status(400).json({ message: "Cannot delete self" })
 
       const user = await User.findById(id)
 
       if (!user)
         return res.status(404).json({ message: "User not found" })
+
+      if (["admin", "semi_admin"].includes(user.role))
+        return res.status(403).json({ message: "Admin / Semi-Admin accounts cannot be deleted here" })
 
       if (user.isDeleted)
   return res.status(400).json({ message: "User already deleted" })
@@ -2386,6 +2570,22 @@ app.delete(
           console.warn("Mailbox deletion notice upon soft-delete:", mailErr.message)
         }
 
+        const actor = actorIdentity(req.user)
+        await logAudit({
+          category: "account",
+          action: "user_soft_deleted",
+          summary: `${actor.actorName} soft-deleted user ${user.fullName || user.name} (${user.name})`,
+          status: "info",
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          actorName: actor.actorName,
+          targetUserId: user._id,
+          targetUserName: user.name,
+          refModel: "User",
+          refId: user._id,
+          after: { isDeleted: true, childrenReassigned: children.length },
+        })
+
         return res.json({
           success: true,
           message: "User soft deleted",
@@ -2412,7 +2612,7 @@ app.delete(
 app.put(
   "/admin/restore-user/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
 
@@ -2426,6 +2626,9 @@ app.put(
       if (!user)
         return res.status(404).json({ message: "User not found" })
 
+      if (req.user.role === "semi_admin" && ["admin", "semi_admin"].includes(user.role))
+        return res.status(403).json({ message: "Semi-Admin cannot restore Admin accounts" })
+
       if (!user.isDeleted)
         return res.status(400).json({ message: "User is not deleted" })
 
@@ -2435,6 +2638,21 @@ app.put(
       user.blockedAt = null
 
       await user.save()
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "account",
+        action: "user_restored",
+        summary: `${actor.actorName} restored deleted user ${user.fullName || user.name} (${user.name})`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: user._id,
+        targetUserName: user.name,
+        refModel: "User",
+        refId: user._id,
+        after: { isDeleted: false, isBlocked: false },
+      })
 
       return res.json({
         success: true,
@@ -2632,7 +2850,7 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
 app.put(
   "/admin/change-parent/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "semi_admin"),
   async (req, res) => {
     try {
       const { id } = req.params
@@ -2646,12 +2864,33 @@ app.put(
 
       const user = await User.findById(id)
       if (!user) return res.status(404).json({ message: "User not found" })
+      if (req.user.role === "semi_admin" && ["admin", "semi_admin"].includes(user.role)) {
+        return res.status(403).json({ message: "Semi-Admin cannot re-parent Admin accounts" })
+      }
 
+      const prevParentId = user.parentId ? String(user.parentId) : null
       const result = await reassignUserParent({
         user,
         newParentId,
-        actorRole: "admin",
+        actorRole: req.user.role,
         actorId: req.user.id,
+      })
+
+      const actor = actorIdentity(req.user)
+      await logAudit({
+        category: "account",
+        action: "parent_reassigned",
+        summary: `${actor.actorName} moved ${user.fullName || result.oldName} (${result.oldName} -> ${result.newName}) under ${result.newParent ? `${result.newParent.fullName} (${result.newParent.name})` : "Root"}`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: user._id,
+        targetUserName: result.newName,
+        refModel: "User",
+        refId: user._id,
+        before: { parentId: prevParentId, systemId: result.oldName },
+        after: { parentId: result.user?.parentId || null, systemId: result.newName },
       })
 
       return res.json({
@@ -2972,6 +3211,7 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
     const { productIds, assignAllProducts, overrideRole, lockRank } = req.body
     const ALLOWED_ROLES = ["user", "seller", "super_ds", "distributor"]
     const chosenOverrideRole = ALLOWED_ROLES.includes(overrideRole) ? overrideRole : null
+    const actor = actorIdentity(req.user)
 
     const request = await UserRequest.findById(req.params.id)
     if (!request) return res.status(404).json({ message: "Request not found" })
@@ -3037,6 +3277,9 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
       request.status = "approved"
       request.approvalStage = "approved"
       request.approvedAt = new Date()
+      request.decidedById = actor.actorId
+      request.decidedByName = actor.actorName
+      request.decidedByRole = actor.actorType
       request.createdUserId = targetUser._id
       request.createdUserName = targetUser.name
       request.createdUserEmail = targetUser.email
@@ -3045,11 +3288,11 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
       await logAudit({
         category: "rank",
         action: "rank_upgrade_approved",
-        summary: `${targetUser.fullName || prevId} (${prevId} -> ${targetUser.name}) upgraded ${prevRole} -> ${effectiveRole}${chosenOverrideRole ? " [Admin Override]" : ` [User Request ${request.qualifyingPPC || 0} PPC]`}`,
+        summary: `${targetUser.fullName || prevId} (${prevId} -> ${targetUser.name}) upgraded ${prevRole} -> ${effectiveRole}${chosenOverrideRole ? ` [${actor.roleLabel} Override]` : ` [User Request ${request.qualifyingPPC || 0} PPC]`}`,
         status: "approved",
-        actorType: "admin",
-        actorId: req.user.id,
-        actorName: chosenOverrideRole ? "Admin (Override)" : (request.distributorDecisionBy ? "Admin (via Distributor)" : "Admin"),
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: `${actor.actorName}${chosenOverrideRole ? " (Override)" : (request.distributorDecisionBy ? " (via Distributor)" : "")}`,
         targetUserId: targetUser._id,
         targetUserName: targetUser.name,
         amountRupees: 0,
@@ -3071,7 +3314,7 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
           targetUser._id,
           "general",
           `🎉 Badhai ho! Admin ne aapki ID (${targetUser.name}) ko ${rankDisplay} par upgrade kar diya hai!`,
-          { senderName: "Admin", senderRole: "admin", targetPage: "ppc-wallet" }
+          { senderName: actor.actorName, senderRole: actor.actorType, targetPage: "ppc-wallet" }
         )
       } catch (ne) { console.warn("Upgrade notif err:", ne.message) }
 
@@ -3094,17 +3337,35 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
       request.status = "approved"
       request.approvalStage = "approved"
       request.approvedAt = new Date()
+      request.decidedById = actor.actorId
+      request.decidedByName = actor.actorName
+      request.decidedByRole = actor.actorType
       request.createdUserId = targetUser._id
       request.createdUserName = targetUser.name
       request.createdUserEmail = targetUser.email
       await request.save()
+
+      await logAudit({
+        category: "account",
+        action: "vendor_approved",
+        summary: `${actor.actorName} activated Vendor Panel for ${targetUser.fullName || targetUser.name} (${targetUser.name})`,
+        status: "approved",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: targetUser._id,
+        targetUserName: targetUser.name,
+        refModel: "UserRequest",
+        refId: request._id,
+        after: { isVendor: true, systemId: targetUser.name },
+      })
 
       try {
         await createNotif(
           targetUser._id,
           "general",
           `🛍️ Mubarak ho! Admin ne aapka Vendor Panel activate kar diya hai. Ab aap products add kar sakte hain!`,
-          { senderName: "Admin", senderRole: "admin", targetPage: "vendor-panel" }
+          { senderName: actor.actorName, senderRole: actor.actorType, targetPage: "vendor-panel" }
         )
       } catch (ne) { console.warn("Vendor notif err:", ne.message) }
 
@@ -3134,7 +3395,7 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
     let parentName = null
     if (actualParentId) {
       const parentUser = await User.findById(actualParentId).select("name role").lean()
-      if (parentUser && parentUser.role !== "admin") {
+      if (parentUser && !["admin", "semi_admin"].includes(parentUser.role)) {
         parentName = parentUser.name
       }
     }
@@ -3144,7 +3405,7 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
       const reqActor = request.requestedBy
         ? await User.findById(request.requestedBy).select("role").lean()
         : null
-      if (reqActor?.role !== "admin") {
+      if (!["admin", "semi_admin"].includes(reqActor?.role)) {
         return res.status(403).json({
           message: "DS / Super DS direct account request se nahi ban sakta — pehle User account approve karein aur user khud order karke rank upgrade request bheje (ya Admin override chunein)."
         })
@@ -3191,11 +3452,29 @@ else if (request.assignAllProducts) {
 
     request.status           = "approved"
     request.approvedAt       = new Date()
+    request.decidedById      = actor.actorId
+    request.decidedByName    = actor.actorName
+    request.decidedByRole    = actor.actorType
     request.createdUserId    = newUser._id
     request.createdUserName  = newUser.name
     request.createdUserEmail = newUser.email
     request.tempPassword     = tempPass
     await request.save()
+
+    await logAudit({
+      category: "account",
+      action: "user_created_from_request",
+      summary: `${actor.actorName} approved ${effectiveRole} request: ${newUser.fullName || newUser.name} (${newUser.name})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: newUser._id,
+      targetUserName: newUser.name,
+      refModel: "UserRequest",
+      refId: request._id,
+      after: { role: effectiveRole, systemId: newUser.name, requestId: String(request._id) },
+    })
 
     // 🔔 Notification — requester + requestedFor (jiske liye tha) ko batao
     try {
@@ -3249,9 +3528,19 @@ app.post("/requests/reject/:id", protect, allowRoles("admin", "semi_admin"), asy
 
     console.log("🔥 REJECT REQUEST ID =", req.params.id)   // ⭐ DEBUG
 
+    const actor = actorIdentity(req.user)
     const request = await UserRequest.findOneAndUpdate(
       { _id: req.params.id, status: "pending" },
-      { $set: { status: "rejected", approvalStage: "rejected", rejectedAt: new Date() } },
+      {
+        $set: {
+          status: "rejected",
+          approvalStage: "rejected",
+          rejectedAt: new Date(),
+          decidedById: actor.actorId,
+          decidedByName: actor.actorName,
+          decidedByRole: actor.actorType,
+        },
+      },
       { new: true }
     )
 
@@ -3269,18 +3558,47 @@ app.post("/requests/reject/:id", protect, allowRoles("admin", "semi_admin"), asy
       if (req.body?.reason) request.adminNote = String(req.body.reason).trim()
       await request.save()
 
+      await logAudit({
+        category: "rank",
+        action: "rank_upgrade_rejected",
+        summary: `${actor.actorName} rejected rank upgrade request (${request.name} -> ${request.targetRole})`,
+        status: "rejected",
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        actorName: actor.actorName,
+        targetUserId: request.requestedBy || null,
+        targetUserName: request.name || "",
+        refModel: "UserRequest",
+        refId: request._id,
+        meta: { adminNote: request.adminNote || "", cooldownDays },
+      })
+
       try {
         await createNotif(
           request.requestedBy,
           "rejected",
           `❌ Admin ne aapki rank upgrade request reject kar di hai. Ab aap ${cooldownDays} din baad (${cooldownUntil.toLocaleDateString("en-IN")}) dobara request bhej sakte hain.`,
-          { senderName: "Admin", senderRole: "admin", targetPage: "ppc-wallet" }
+          { senderName: actor.actorName, senderRole: actor.actorType, targetPage: "ppc-wallet" }
         )
       } catch (ne) { console.error("Notif error:", ne.message) }
       return res.json({ success: true, cooldownDays, cooldownUntil })
     }
 
     // 🔔 Notification — requester + requestedFor ko batao
+    await logAudit({
+      category: "account",
+      action: "request_rejected",
+      summary: `${actor.actorName} rejected ${request.type} request for ${request.name || request.email || "member"}`,
+      status: "rejected",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: request.requestedBy || null,
+      targetUserName: request.name || "",
+      refModel: "UserRequest",
+      refId: request._id,
+    })
+
     try {
       await notifyRequestRejected({
         request,

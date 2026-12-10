@@ -5,7 +5,7 @@ import { RoyaltyPool, RoyaltyDistribution } from "../models/RoyaltyPool.js"
 import User from "../models/User.js"
 import PPCSettings from "../models/PPCSettings.js"
 import Commission from "../commission/commission.model.js"
-import { logAudit } from "../models/AuditLog.js"
+import { logAudit, actorIdentity } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -240,6 +240,26 @@ router.put("/settings", protect, allowRoles("admin", "semi_admin"), async (req, 
     pool.currentCycle.accumulatedPoolPPC = rate > 0 ? (pool.currentCycle.accumulatedPoolRupees / rate) : 0
 
     await pool.save()
+
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "system",
+      action: "royalty_settings_updated",
+      summary: `${actor.actorName} updated Royalty Pool settings (Rs.${pool.poolMultiplier}/PPC, ${pool.cyclePeriod})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      refModel: "RoyaltyPool",
+      refId: pool._id,
+      after: {
+        poolMultiplier: pool.poolMultiplier,
+        poolPercentage: pool.poolPercentage,
+        cyclePeriod: pool.cyclePeriod,
+        isActive: pool.isActive,
+      },
+    })
+
     res.json({ success: true, pool })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })
@@ -250,6 +270,20 @@ router.put("/settings", protect, allowRoles("admin", "semi_admin"), async (req, 
 router.post("/disburse", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { distRecord, poolRupees, distributorsCount } = await executeRoyaltyDisbursement({ disbursedBy: req.user.id })
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "money",
+      action: "royalty_disbursed",
+      summary: `${actor.actorName} disbursed Distributorship Closing Pool Rs.${Math.round(poolRupees)} equally to ${distributorsCount} distributors`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserName: "Distributors",
+      amountRupees: Math.round(poolRupees * 100) / 100,
+      refModel: "RoyaltyDistribution",
+      refId: distRecord._id,
+    })
 
     res.json({
       success: true,
@@ -293,19 +327,20 @@ export const resetRoyaltyState = async ({ clearHistory = true, resetWallets = fa
 }
 
 /* ── POST /api/royalty/reset — Admin resets current pool cycle & optional history/wallets ── */
-router.post("/reset", protect, allowRoles("admin"), async (req, res) => {
+router.post("/reset", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const clearHistory = req.body?.clearHistory !== false
     const resetWallets = Boolean(req.body?.resetWallets)
     const result = await resetRoyaltyState({ clearHistory, resetWallets })
+    const actor = actorIdentity(req.user)
     await logAudit({
       category: "system",
       action: "royalty_reset",
-      summary: `Admin reset Royalty Pool (${result.deletedHistoryCount} distributions cleared${result.walletsReset ? ", wallets reset" : ""})`,
+      summary: `${actor.actorName} reset Royalty Pool (${result.deletedHistoryCount} distributions cleared${result.walletsReset ? ", wallets reset" : ""})`,
       status: "info",
-      actorType: "admin",
-      actorId: req.user.id,
-      actorName: req.user.name || "Admin",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
       meta: result,
     })
     res.json({

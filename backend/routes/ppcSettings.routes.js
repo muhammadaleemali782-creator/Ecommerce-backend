@@ -5,6 +5,7 @@ import PPCSettings from "../models/PPCSettings.js"
 import Commission from "../commission/commission.model.js"
 import User from "../models/User.js"
 import Order from "../models/Order.js"
+import { logAudit, actorIdentity } from "../models/AuditLog.js"
 
 const router = express.Router()
 
@@ -250,6 +251,27 @@ router.post("/update", auth, allowRoles("admin", "semi_admin"), async (req, res)
     
     settings.lastUpdatedBy = req.user.id
     await settings.save()
+
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "system",
+      action: "ppc_settings_updated",
+      summary: `${actor.actorName} updated Distribution Wallet / Profit % settings (PPC=Rs.${settings.basePPCValue}, DRP=${settings.drpDefaultValue}${settings.drpDefaultType === "percent" ? "%" : "Rs"})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      refModel: "PPCSettings",
+      refId: settings._id,
+      after: {
+        basePPCValue: settings.basePPCValue,
+        equalThreeWaySplit: settings.equalThreeWaySplit,
+        distributionRates: settings.distributionRates,
+        userOrderDistributionRates: settings.userOrderDistributionRates,
+        drpDefaultType: settings.drpDefaultType,
+        drpDefaultValue: settings.drpDefaultValue,
+      },
+    })
     
     console.log("✅ PPC settings updated")
     
@@ -398,7 +420,7 @@ const buildLedgerResponse = async ({ targetUserId, viewerRole, startDate, endDat
   }
 }
 
-router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin"), async (req, res) => {
+router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin", "semi_admin"), async (req, res) => {
   try {
     const { startDate, endDate, walletType } = req.query
     const data = await buildLedgerResponse({
@@ -416,7 +438,7 @@ router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "use
   }
 })
 
-router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
+router.get("/ledger/:userId", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { startDate, endDate, walletType } = req.query
     const data = await buildLedgerResponse({
@@ -435,10 +457,22 @@ router.get("/ledger/:userId", auth, allowRoles("admin"), async (req, res) => {
 })
 
 // ⭐ Admin triggers monthly lifetime salary payout manually
-router.post("/run-salary-payout", auth, allowRoles("admin"), async (req, res) => {
+router.post("/run-salary-payout", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { executeMonthlySalaryPayout } = await import("../services/salaryPayoutService.js")
-    const result = await executeMonthlySalaryPayout({ triggeredBy: "admin_manual" })
+    const actor = actorIdentity(req.user)
+    const result = await executeMonthlySalaryPayout({ triggeredBy: `${actor.actorType}_manual` })
+    await logAudit({
+      category: "money",
+      action: "salary_payout_triggered",
+      summary: `${actor.actorName} ran Monthly Salary Payout (${result?.creditedCount || 0} users, Rs.${result?.totalAmountCredited || 0})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      amountRupees: Number(result?.totalAmountCredited || 0),
+      meta: result,
+    })
     res.json(result)
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })
@@ -612,10 +646,21 @@ router.get("/distribution-wallet", auth, allowRoles("admin", "semi_admin"), asyn
 })
 
 // ⭐ Admin triggers weekly rank maintenance check manually
-router.post("/run-weekly-check", auth, allowRoles("admin"), async (req, res) => {
+router.post("/run-weekly-check", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { checkAndRunWeeklyRankMaintenance } = await import("../services/rankService.js")
     const result = await checkAndRunWeeklyRankMaintenance({ force: Boolean(req.body?.force) })
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "rank",
+      action: "weekly_rank_check_triggered",
+      summary: `${actor.actorName} ran weekly rank check (checked: ${result?.checked || 0}, maintained: ${result?.maintained || 0}, demoted: ${result?.demoted || 0})`,
+      status: "info",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      meta: result,
+    })
     res.json({ success: true, ...result })
   } catch (err) {
     res.status(500).json({ success: false, message: err.message })

@@ -17,7 +17,7 @@ const auditLogSchema = new mongoose.Schema(
     },
     actorType: {
       type: String,
-      enum: ["user", "seller", "super_ds", "distributor", "digital_marketing", "admin", "system", "ai_or_db_script"],
+      enum: ["user", "seller", "super_ds", "distributor", "digital_marketing", "semi_admin", "vendor", "admin", "system", "ai_or_db_script"],
       default: "system",
       index: true,
     },
@@ -41,6 +41,23 @@ auditLogSchema.index({ createdAt: -1 })
 auditLogSchema.index({ category: 1, createdAt: -1 })
 
 const AuditLog = mongoose.model("AuditLog", auditLogSchema)
+
+export const actorIdentity = (reqUser, fallback = "Admin") => {
+  const role = reqUser?.role || "admin"
+  const isSemi = role === "semi_admin"
+  const roleLabel = isSemi ? "Semi-Admin" : role === "admin" ? "Admin" : role
+  const code = String(reqUser?.name || reqUser?.fullName || "").trim()
+  const actorName = code && code.toLowerCase() !== roleLabel.toLowerCase()
+    ? `${roleLabel} (${code})`
+    : (roleLabel || fallback)
+  return {
+    actorType: role,
+    actorId: reqUser?.id || reqUser?._id || null,
+    actorName,
+    isSemiAdmin: isSemi,
+    roleLabel,
+  }
+}
 
 // ponytail: best-effort non-throwing logger so audit failures never block orders/payouts
 export const logAudit = async (entry) => {
