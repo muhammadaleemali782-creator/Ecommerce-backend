@@ -137,7 +137,16 @@ router.get("/tree", auth, async (req, res) => {
   try {
     console.log("🌐 Network tree requested by:", req.user?.id, req.user?.role)
 
-    const users = await User.find({ isDeleted: { $ne: true } }, "name fullName email role parentId").lean()
+    if (req.user.role === "digital_marketing") {
+      return res.json({ success: true, tree: [], isRoutingOnly: true })
+    }
+
+    const allUsers = await User.find({ isDeleted: { $ne: true } }, "name fullName email role parentId").lean()
+    const dmIds = new Set(allUsers.filter(u => u.role === "digital_marketing").map(u => String(u._id)))
+    const users = allUsers.filter(u =>
+      u.role !== "digital_marketing" &&
+      !(u.role === "user" && u.parentId && dmIds.has(String(u.parentId)))
+    )
 
     const buildTree = (pid) =>
       users

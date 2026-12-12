@@ -1276,7 +1276,7 @@ const ensureDigitalMarketingStem = async () => {
           email: dmEmail,
           password: hashed,
           role: "digital_marketing",
-          parentId: admin ? admin._id : null,
+          parentId: null,
           canCreateUsers: false,
           canCreateDS: false,
           sales: 0,
@@ -2094,10 +2094,17 @@ app.post(
       const finalEmail = await ensureUniqueEmail(email)
 
       // ⭐ Actual parentId decide karo
-      const actualParentId =
+      let actualParentId =
         ["admin", "semi_admin"].includes(req.user.role)
           ? (parentId ? parentId : null)
           : req.user.id
+      if (role === "semi_admin") {
+        const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+          .sort({ createdAt: 1 })
+          .select("_id")
+          .lean()
+        if (rootAdmin?._id) actualParentId = rootAdmin._id
+      }
 
       // ⭐ Parent ka name lo
       // ⭐ FIX: Agar parent admin hai to prefix mat lagao
@@ -2807,6 +2814,16 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
       err.status = 404
       throw err
     }
+    if (newParentUser.role === "digital_marketing") {
+      const err = new Error("Digital Marketing routing desk ke niche sales member assign nahi kiya ja sakta.")
+      err.status = 400
+      throw err
+    }
+    if (user.role === "semi_admin" && newParentUser.role !== "admin") {
+      const err = new Error("Semi-Admin hamesha Admin ke niche hi rahega.")
+      err.status = 400
+      throw err
+    }
     if (actorRole === "digital_marketing") {
       if (newParentUser.isBlocked) {
         const err = new Error("Blocked user ke niche assign nahi kar sakte")
@@ -3499,7 +3516,15 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
     // ⭐ parentId decide karo:
     // requestedForId → jiske liye request thi (selected member)
     // fallback → requestedBy (jo request kiya)
-    const actualParentId = request.requestedForId || request.requestedBy || null
+    let actualParentId = request.requestedForId || request.requestedBy || null
+    const effectiveRole = chosenOverrideRole || request.type
+    if (effectiveRole === "semi_admin") {
+      const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+        .sort({ createdAt: 1 })
+        .select("_id")
+        .lean()
+      if (rootAdmin?._id) actualParentId = rootAdmin._id
+    }
 
     let parentName = null
     if (actualParentId) {
@@ -3509,7 +3534,6 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
       }
     }
 
-    const effectiveRole = chosenOverrideRole || request.type
     if (!chosenOverrideRole && ["seller", "super_ds"].includes(effectiveRole)) {
       const reqActor = request.requestedBy
         ? await User.findById(request.requestedBy).select("role").lean()

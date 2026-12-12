@@ -29,6 +29,7 @@ const { default: ppcSettingsRoutes } = await mod("routes/ppcSettings.routes.js")
 const { default: rankRoutes } = await mod("routes/rank.routes.js")
 const { default: royaltyRoutes } = await mod("routes/royalty.routes.js")
 const { default: withdrawalRoutes } = await mod("routes/withdrawal.routes.js")
+const { default: userRoutes } = await mod("routes/users.js")
 
 const app = express()
 app.use(express.json())
@@ -38,6 +39,7 @@ app.use("/api/ppc-settings", ppcSettingsRoutes)
 app.use("/api/rank", rankRoutes)
 app.use("/api/royalty", royaltyRoutes)
 app.use("/api/withdrawals", withdrawalRoutes)
+app.use("/users", userRoutes)
 
 const sign = (u) => jwt.sign({ id: String(u._id), role: u.role, name: u.name }, process.env.JWT_SECRET, { expiresIn: "1h" })
 
@@ -337,7 +339,30 @@ const run = async () => {
       journeyRes.journey.some(j => j.telemetry?.deviceModel === "Test Device X1"),
       "User 1-line journey missing creator or telemetry"
     )
-    console.log("   OK: Digital Marketing blocked everywhere, T&C telemetry captured, 1-line journey verified!")
+
+    // Verify /users/tree isolates digital_marketing + unrouted DM leads and shows semi_admin under Admin
+    await User.findByIdAndUpdate(semiDoc._id, { $set: { parentId: adminDoc._id } })
+    const adminTreeRes = await reqJson(baseUrl, "GET", "/users/tree", tokAdmin)
+    assert(adminTreeRes.status === 200 && Array.isArray(adminTreeRes.data.tree), "GET /users/tree failed")
+    const treeIds = new Set()
+    const treeRoles = new Set()
+    const walkIds = (nodes) => {
+      for (const n of nodes || []) {
+        treeIds.add(String(n.id))
+        treeRoles.add(n.role)
+        walkIds(n.children)
+      }
+    }
+    walkIds(adminTreeRes.data.tree)
+    assert(!treeRoles.has("digital_marketing") && !treeIds.has(String(dmDoc._id)), "DM must NEVER appear in sales /users/tree")
+    assert(!treeIds.has(String(dmChild._id)), "Unrouted DM user lead must stay out of sales /users/tree")
+    const adminRootKids = adminTreeRes.data.tree[0]?.children || []
+    assert(adminRootKids.some(k => String(k.id) === String(semiDoc._id) && k.role === "semi_admin"), "Semi-Admin must sit directly under Admin in /users/tree")
+
+    const dmTreeRes = await reqJson(baseUrl, "GET", "/users/tree", sign(dmDoc))
+    assert(dmTreeRes.status === 200 && dmTreeRes.data.isRoutingOnly === true && dmTreeRes.data.tree.length === 0, "DM /users/tree must return empty routing-only tree")
+
+    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin under Admin, T&C telemetry & 1-line journey verified!")
 
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {
