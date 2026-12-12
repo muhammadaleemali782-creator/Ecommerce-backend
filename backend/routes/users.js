@@ -141,7 +141,7 @@ router.get("/tree", auth, async (req, res) => {
       return res.json({ success: true, tree: [], isRoutingOnly: true })
     }
 
-    const allUsers = await User.find({ isDeleted: { $ne: true } }, "name fullName email role parentId").lean()
+    const allUsers = await User.find({ isDeleted: { $ne: true } }, "name fullName email role parentId createdAt").sort({ createdAt: 1 }).lean()
     const dmIds = new Set(allUsers.filter(u => u.role === "digital_marketing").map(u => String(u._id)))
     const users = allUsers.filter(u =>
       !["digital_marketing", "vendor"].includes(u.role) &&
@@ -206,7 +206,7 @@ router.get("/tree", auth, async (req, res) => {
       const adminUser = users.find(u => u.role === "admin")
       const adminId = adminUser ? String(adminUser._id) : null
       const nonAdminIds = new Set(users.filter(u => u.role !== "admin").map(u => String(u._id)))
-      const topLevel = users.filter(u => {
+      let topLevel = users.filter(u => {
         if (u.role === "admin") return false
         const pid = u.parentId ? String(u.parentId) : null
         if (!pid || pid === "null" || pid === "") return true
@@ -221,6 +221,14 @@ router.get("/tree", auth, async (req, res) => {
         role: u.role,
         children: buildTree(String(u._id))
       }))
+      const semiRoots = topLevel.filter(u => u.role === "semi_admin")
+      const directSalesRoots = topLevel.filter(u => u.role !== "semi_admin")
+      if (semiRoots.length > 0) {
+        if (directSalesRoots.length > 0) {
+          semiRoots[0].children = [...(semiRoots[0].children || []), ...directSalesRoots]
+        }
+        topLevel = semiRoots
+      }
       console.log("🌳 Admin topLevel:", topLevel.length)
       return res.json({
         success: true,

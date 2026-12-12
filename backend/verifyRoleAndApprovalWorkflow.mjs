@@ -358,6 +358,9 @@ const run = async () => {
     assert(!treeIds.has(String(dmChild._id)), "Unrouted DM user lead must stay out of sales /users/tree")
     const adminRootKids = adminTreeRes.data.tree[0]?.children || []
     assert(adminRootKids.some(k => String(k.id) === String(semiDoc._id) && k.role === "semi_admin"), "Semi-Admin must sit directly under Admin in /users/tree")
+    assert(adminRootKids.every(k => k.role === "semi_admin"), "Admin root children must ONLY be Semi-Admin(s) when a Semi-Admin exists (existing/new sales nodes sit under Semi-Admin)")
+    const hasDescendant = (nodes, targetId) => (nodes || []).some(n => String(n.id) === String(targetId) || hasDescendant(n.children, targetId))
+    assert(adminRootKids.some(sa => hasDescendant(sa.children, distDoc._id)), "Top-level distributor without explicit parent must sit under Semi-Admin")
 
     // Verify DM & Vendor desks sit separately beside Admin/Semi-Admin (in dmTrees / vendorTrees) and DM empties after routing
     assert(
