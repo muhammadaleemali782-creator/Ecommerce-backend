@@ -354,23 +354,27 @@ const run = async () => {
       }
     }
     walkIds(adminTreeRes.data.tree)
-    assert(!treeRoles.has("digital_marketing") && !treeIds.has(String(dmDoc._id)), "DM must NEVER appear in sales /users/tree")
+    assert(!treeRoles.has("digital_marketing") && !treeRoles.has("vendor") && !treeIds.has(String(dmDoc._id)) && !treeIds.has(String(vendorDoc._id)), "DM and Vendor must NEVER appear in sales /users/tree")
     assert(!treeIds.has(String(dmChild._id)), "Unrouted DM user lead must stay out of sales /users/tree")
     const adminRootKids = adminTreeRes.data.tree[0]?.children || []
     assert(adminRootKids.some(k => String(k.id) === String(semiDoc._id) && k.role === "semi_admin"), "Semi-Admin must sit directly under Admin in /users/tree")
 
-    // Verify DM routing desk sits separately beside Admin/Semi-Admin (in dmTrees) and empties after routing
+    // Verify DM & Vendor desks sit separately beside Admin/Semi-Admin (in dmTrees / vendorTrees) and DM empties after routing
     assert(
       Array.isArray(adminTreeRes.data.dmTrees) &&
-      adminTreeRes.data.dmTrees.some(d => String(d.id) === String(dmDoc._id) && (d.children || []).some(c => String(c.id) === String(dmChild._id))),
-      "Admin /users/tree must include separate dmTrees with unrouted DM leads"
+      adminTreeRes.data.dmTrees.some(d => String(d.id) === String(dmDoc._id) && (d.children || []).some(c => String(c.id) === String(dmChild._id))) &&
+      Array.isArray(adminTreeRes.data.vendorTrees) &&
+      adminTreeRes.data.vendorTrees.some(v => String(v.id) === String(vendorDoc._id) && v.role === "vendor"),
+      "Admin /users/tree must include separate dmTrees and vendorTrees"
     )
     const semiTreeBefore = await reqJson(baseUrl, "GET", "/users/tree", tokSemi)
     assert(
       semiTreeBefore.status === 200 &&
       Array.isArray(semiTreeBefore.data.dmTrees) &&
-      semiTreeBefore.data.dmTrees.some(d => String(d.id) === String(dmDoc._id) && d.leadCount === 1),
-      "Semi-Admin /users/tree must also show separate DM desk beside tree"
+      semiTreeBefore.data.dmTrees.some(d => String(d.id) === String(dmDoc._id) && d.leadCount === 1) &&
+      Array.isArray(semiTreeBefore.data.vendorTrees) &&
+      semiTreeBefore.data.vendorTrees.some(v => String(v.id) === String(vendorDoc._id)),
+      "Semi-Admin /users/tree must also show separate DM and Vendor desks beside tree"
     )
 
     // Verify nested semi_admin -> sub-semi_admin -> member hierarchy in /users/tree

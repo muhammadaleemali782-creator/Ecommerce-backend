@@ -144,7 +144,7 @@ router.get("/tree", auth, async (req, res) => {
     const allUsers = await User.find({ isDeleted: { $ne: true } }, "name fullName email role parentId").lean()
     const dmIds = new Set(allUsers.filter(u => u.role === "digital_marketing").map(u => String(u._id)))
     const users = allUsers.filter(u =>
-      u.role !== "digital_marketing" &&
+      !["digital_marketing", "vendor"].includes(u.role) &&
       !(u.parentId && dmIds.has(String(u.parentId)) && !["admin", "semi_admin"].includes(u.role))
     )
 
@@ -188,6 +188,18 @@ router.get("/tree", auth, async (req, res) => {
         }
       })
 
+    const vendorTrees = allUsers
+      .filter(u => u.role === "vendor")
+      .map(v => ({
+        id: String(v._id),
+        name: v.name,
+        fullName: v.fullName || "",
+        email: v.email || "",
+        role: "vendor",
+        isVendorDesk: true,
+        children: []
+      }))
+
     /* ================= ADMIN ================= */
     if (["admin", "semi_admin"].includes(req.user.role)) {
       console.log("👉 Admin full tree")
@@ -213,7 +225,8 @@ router.get("/tree", auth, async (req, res) => {
       return res.json({
         success: true,
         tree: [{ id: adminId || "admin", name: adminUser?.name || "Admin", fullName: adminUser?.fullName || "Administrator", role: "admin", children: topLevel }],
-        dmTrees
+        dmTrees,
+        vendorTrees
       })
     }
 
