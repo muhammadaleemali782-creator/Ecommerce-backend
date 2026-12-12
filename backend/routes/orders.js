@@ -14,7 +14,7 @@ import {
   notifyConfirmed,
   notifyRejected,
 } from "../utils/notifHelper.js"
-import { logAudit } from "../models/AuditLog.js"
+import { logAudit, actorIdentity } from "../models/AuditLog.js"
 import { isNonSellingRole, extractSecurityTelemetry, buildUserTelemetrySet } from "../utils/securityTelemetry.js"
 
 const router = express.Router()
@@ -264,7 +264,7 @@ router.post("/", protect, async (req, res) => {
     // 🔔 Notifications — distributor + admins ko batao
     try {
       const distributor = nearestDistId ? await User.findById(nearestDistId).select("name") : null
-      const admins      = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id")
+      const admins      = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id")
       const adminIds    = admins.map(a => a._id)
       await notifyNewOrder({ order, seller: me, distributor, adminIds })
     } catch (ne) { console.error("Notif error:", ne.message) }
@@ -342,7 +342,7 @@ router.put("/dist-approve/:id", protect, allowRoles("distributor"), async (req, 
     // 🔔 Notification — seller + admins ko batao
     try {
       const distUser = await User.findById(req.user.id).select("name")
-      const admins   = await User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id")
+      const admins   = await User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id")
       const adminIds = admins.map(a => a._id)
       await notifyDistApproved({ order, distributor: distUser, adminIds })
     } catch (ne) { console.error("Notif error:", ne.message) }
@@ -361,7 +361,7 @@ router.put("/vendor-approve/:id", protect, async (req, res) => {
     const order = await Order.findById(req.params.id)
     if (!order) return res.status(404).json({ msg: "Order not found" })
 
-    const isAdmin = req.user.role === "admin"
+    const isAdmin = ["admin", "semi_admin"].includes(req.user.role)
     let isVendorOwner = Array.isArray(order.vendorIds) && order.vendorIds.some(v => String(v) === String(req.user.id))
     if (!isVendorOwner && Array.isArray(order.items) && order.items.length > 0) {
       const pids = order.items.map(i => i.productId || i._id || i.product).filter(Boolean)
@@ -393,7 +393,7 @@ router.put("/vendor-approve/:id", protect, async (req, res) => {
     try {
       const [{ notifyVendorApproved }, admins] = await Promise.all([
         import("../utils/notifHelper.js"),
-        User.find({ role: "admin", isDeleted: { $ne: true } }).select("_id"),
+        User.find({ role: { $in: ["admin", "semi_admin"] }, isDeleted: { $ne: true } }).select("_id"),
       ])
       const vendorUser = await User.findById(req.user.id).select("name fullName")
       await notifyVendorApproved({ order, vendor: vendorUser, adminIds: admins.map(a => a._id) })
@@ -414,7 +414,7 @@ router.put("/vendor-approve/:id", protect, async (req, res) => {
    Body: { note, noteVisible }
    ⭐ Yahan PPC + Sales trigger hoti hai
 ═══════════════════════════════════════════════ */
-router.put("/admin-approve/:id", protect, allowRoles("admin"), async (req, res) => {
+router.put("/admin-approve/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { note = "", noteVisible = false } = req.body
 
@@ -454,14 +454,15 @@ router.put("/admin-approve/:id", protect, allowRoles("admin"), async (req, res) 
       await notifyConfirmed({ order })
     } catch (ne) { console.error("Notif error:", ne.message) }
 
+    const actor = actorIdentity(req.user)
     await logAudit({
       category: "order",
       action: "order_confirmed",
-      summary: `Admin confirmed Order #${String(order._id).slice(-6)} (Seller: ${order.sellerId?.name || "-"}) - Rs.${Number(order.total || 0).toLocaleString("en-IN")}`,
+      summary: `${actor.actorName} confirmed Order #${String(order._id).slice(-6)} (Seller: ${order.sellerId?.name || "-"}) - Rs.${Number(order.total || 0).toLocaleString("en-IN")}`,
       status: "approved",
-      actorType: "admin",
-      actorId: req.user.id,
-      actorName: req.user.name || "Admin",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
       targetUserId: order.sellerId?._id || order.userId || null,
       targetUserName: order.sellerId?.name || "",
       amountRupees: Number(order.total || 0),
@@ -630,7 +631,7 @@ router.put("/reject/:id", protect, async (req, res) => {
 
     const isDistributor = req.user.role === "distributor" &&
       (String(order.distributorId) === String(req.user.id) || String(order.placedById) === String(req.user.id))
-    const isAdmin = req.user.role === "admin"
+    const isAdmin = ["admin", "semi_admin"].includes(req.user.role)
     let isVendorOwner = Array.isArray(order.vendorIds) && order.vendorIds.some(v => String(v) === String(req.user.id))
     if (!isVendorOwner && Array.isArray(order.items) && order.items.length > 0) {
       const pids = order.items.map(i => i.productId || i._id || i.product).filter(Boolean)
@@ -740,7 +741,7 @@ router.get("/mine", protect, allowRoles("seller", "super_ds", "user"), async (re
 /* ═══════════════════════════════════════════════
    GET /orders/admin — Admin all orders with all details
 ═══════════════════════════════════════════════ */
-router.get("/admin", protect, allowRoles("admin"), async (req, res) => {
+router.get("/admin", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { status } = req.query
     const query = status && status !== "all" ? { status } : {}

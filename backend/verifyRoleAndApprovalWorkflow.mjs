@@ -456,7 +456,34 @@ const run = async () => {
       "Semi-Admin POST /orders response stripped DRP item/order totals"
     )
 
-    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin product/invoice details & T&C telemetry verified!")
+    const semiOrdersList = await reqJson(baseUrl, "GET", "/orders/admin", tokSemi)
+    assert(
+      semiOrdersList.status === 200 &&
+      Array.isArray(semiOrdersList.data) &&
+      semiOrdersList.data.some(o => String(o._id) === String(semiOrdRes.data._id)),
+      `Semi-Admin GET /orders/admin failed (${semiOrdersList.status})`
+    )
+    const semiApproveOrd = await reqJson(baseUrl, "PUT", `/orders/admin-approve/${semiOrdRes.data._id}`, tokSemi, {
+      note: "Semi-Admin confirmed",
+      noteVisible: true,
+    })
+    assert(
+      semiApproveOrd.status === 200 && semiApproveOrd.data?.order?.status === "confirmed",
+      `Semi-Admin PUT /orders/admin-approve failed (${semiApproveOrd.status})`
+    )
+    const semiOrdAudit = await AuditLog.findOne({ refId: semiOrdRes.data._id, action: "order_confirmed" }).lean()
+    assert(semiOrdAudit && semiOrdAudit.actorType === "semi_admin", "Semi-Admin order confirmation missing from AuditLog")
+
+    const semiProfitStmt = await reqJson(baseUrl, "GET", "/api/ppc-settings/ledger", tokSemi)
+    assert(
+      semiProfitStmt.status === 200 &&
+      semiProfitStmt.data?.user?.role === "admin" &&
+      Array.isArray(semiProfitStmt.data?.ledger) &&
+      semiProfitStmt.data.ledger.some(l => String(l.order?._id) === String(semiOrdRes.data._id) && Array.isArray(l.orderSplits) && l.orderSplits.length > 0),
+      `Semi-Admin Profit Statement missing Company Account / orderSplits breakdown: ${JSON.stringify(semiProfitStmt.data?.user)}`
+    )
+
+    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin order approval, profit statement, product/invoice details & T&C telemetry verified!")
 
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {

@@ -330,7 +330,7 @@ const buildLedgerResponse = async ({ targetUserId, viewerRole, startDate, endDat
   const breakdownByOrder = new Map()
   if (orderIds.length > 0) {
     const splitFilter = { orderId: { $in: orderIds }, status: { $ne: "rejected" } }
-    if (viewerRole !== "admin") splitFilter.toUser = targetUserId
+    if (!["admin", "semi_admin"].includes(viewerRole)) splitFilter.toUser = targetUserId
     const allSplits = await Commission.find(splitFilter)
       .populate("toUser", "name fullName role")
       .sort({ level: 1, createdAt: 1 })
@@ -423,8 +423,16 @@ const buildLedgerResponse = async ({ targetUserId, viewerRole, startDate, endDat
 router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin", "semi_admin"), async (req, res) => {
   try {
     const { startDate, endDate, walletType } = req.query
+    let effectiveTargetUserId = req.user.id
+    if (req.user.role === "semi_admin") {
+      const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+        .sort({ createdAt: 1 })
+        .select("_id")
+        .lean()
+      if (rootAdmin?._id) effectiveTargetUserId = rootAdmin._id
+    }
     const data = await buildLedgerResponse({
-      targetUserId: req.user.id,
+      targetUserId: effectiveTargetUserId,
       viewerRole: req.user.role,
       startDate,
       endDate,
