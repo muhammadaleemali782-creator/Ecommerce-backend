@@ -359,6 +359,41 @@ const run = async () => {
     const adminRootKids = adminTreeRes.data.tree[0]?.children || []
     assert(adminRootKids.some(k => String(k.id) === String(semiDoc._id) && k.role === "semi_admin"), "Semi-Admin must sit directly under Admin in /users/tree")
 
+    // Verify DM routing desk sits separately beside Admin/Semi-Admin (in dmTrees) and empties after routing
+    assert(
+      Array.isArray(adminTreeRes.data.dmTrees) &&
+      adminTreeRes.data.dmTrees.some(d => String(d.id) === String(dmDoc._id) && (d.children || []).some(c => String(c.id) === String(dmChild._id))),
+      "Admin /users/tree must include separate dmTrees with unrouted DM leads"
+    )
+    const semiTreeBefore = await reqJson(baseUrl, "GET", "/users/tree", tokSemi)
+    assert(
+      semiTreeBefore.status === 200 &&
+      Array.isArray(semiTreeBefore.data.dmTrees) &&
+      semiTreeBefore.data.dmTrees.some(d => String(d.id) === String(dmDoc._id) && d.leadCount === 1),
+      "Semi-Admin /users/tree must also show separate DM desk beside tree"
+    )
+
+    // Verify nested semi_admin -> sub-semi_admin -> member hierarchy in /users/tree
+    const sa2Id = await generateUserId("semi_admin", User)
+    const sa2Doc = await User.create({ name: sa2Id, fullName: "Sub SemiAdmin", email: `test_sa2_${ts}@test.local`, password: "x", role: "semi_admin", parentId: semiDoc._id })
+    const sa2Child = await User.create({ name: `DS98${ts % 100}`, fullName: "SA2 Member", email: `test_sa2_ds_${ts}@test.local`, password: "x", role: "seller", parentId: sa2Doc._id })
+    createdUserIds.push(sa2Doc._id, sa2Child._id)
+
+    // Simulate routing dmChild out from DM001 under dsReal
+    await User.findByIdAndUpdate(dmChild._id, { $set: { parentId: dsReal._id } })
+    const treeAfterRoute = await reqJson(baseUrl, "GET", "/users/tree", tokSemi)
+    assert(treeAfterRoute.status === 200, "Semi-Admin post-route /users/tree failed")
+    const dmDeskAfter = (treeAfterRoute.data.dmTrees || []).find(d => String(d.id) === String(dmDoc._id))
+    assert(dmDeskAfter && dmDeskAfter.leadCount === 0 && dmDeskAfter.children.length === 0, "Routed DM desk should show empty (0 leads)")
+    const postIds = new Set()
+    walkIds(treeAfterRoute.data.tree.map(n => n))
+    const collectAll = (nodes) => { for (const n of nodes || []) { postIds.add(String(n.id)); collectAll(n.children) } }
+    collectAll(treeAfterRoute.data.tree)
+    assert(postIds.has(String(dmChild._id)), "Routed DM user should now appear in sales /users/tree under sponsor")
+    const semiNodeInTree = (treeAfterRoute.data.tree[0]?.children || []).find(k => String(k.id) === String(semiDoc._id))
+    const sa2Node = (semiNodeInTree?.children || []).find(k => String(k.id) === String(sa2Doc._id))
+    assert(sa2Node && (sa2Node.children || []).some(c => String(c.id) === String(sa2Child._id)), "Nested Semi-Admin subtree & its members must appear under Semi-Admin")
+
     const dmTreeRes = await reqJson(baseUrl, "GET", "/users/tree", sign(dmDoc))
     assert(dmTreeRes.status === 200 && dmTreeRes.data.isRoutingOnly === true && dmTreeRes.data.tree.length === 0, "DM /users/tree must return empty routing-only tree")
 

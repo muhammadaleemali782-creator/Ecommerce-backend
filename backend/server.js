@@ -128,12 +128,36 @@ const getAllowedCreationRoles = (actorUser, settings, { includeSuperDSForAdmin =
       : ["vendor", "distributor", "digital_marketing", "seller", "user"]
   }
   if (actorUser.role === "semi_admin") {
-    return ["vendor", "distributor", "super_ds", "seller", "user"]
+    return ["semi_admin", "vendor", "distributor", "super_ds", "seller", "user"]
   }
   const controls = settings?.creationControls || {}
   const allowUser = controls.allowAnyUserCreateUser !== false && actorUser.canCreateUsers !== false
   // Non-admin referral links & member creation are strictly limited to "user" role
   return allowUser ? ["user"] : []
+}
+
+const resolveParentForNewMember = async ({ reqUser, requestedParentId, targetRole }) => {
+  if (targetRole === "semi_admin") {
+    if (requestedParentId && mongoose.Types.ObjectId.isValid(requestedParentId)) {
+      const candidate = await User.findById(requestedParentId).select("_id role isDeleted").lean()
+      if (candidate && !candidate.isDeleted && ["admin", "semi_admin"].includes(candidate.role)) {
+        return candidate._id
+      }
+    }
+    if (reqUser?.role === "semi_admin") return reqUser.id
+    const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+      .sort({ createdAt: 1 })
+      .select("_id")
+      .lean()
+    return rootAdmin?._id || reqUser?.id || null
+  }
+  if (["admin", "semi_admin"].includes(reqUser?.role)) {
+    if (requestedParentId && mongoose.Types.ObjectId.isValid(requestedParentId)) {
+      return requestedParentId
+    }
+    return reqUser.role === "semi_admin" ? reqUser.id : null
+  }
+  return reqUser?.id || null
 }
 import { validateIdNumber, validateIndianPhone } from "./utils/idValidation.js"
 
@@ -2094,17 +2118,12 @@ app.post(
       const finalEmail = await ensureUniqueEmail(email)
 
       // ⭐ Actual parentId decide karo
-      let actualParentId =
-        ["admin", "semi_admin"].includes(req.user.role)
-          ? (parentId ? parentId : null)
-          : req.user.id
-      if (role === "semi_admin") {
-        const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
-          .sort({ createdAt: 1 })
-          .select("_id")
-          .lean()
-        if (rootAdmin?._id) actualParentId = rootAdmin._id
-      }
+      // Actual parentId resolve helper: semi_admin only under admin/semi_admin; semi_admin's members default under creating semi_admin
+      let actualParentId = await resolveParentForNewMember({
+        reqUser: req.user,
+        requestedParentId: parentId,
+        targetRole: role
+      })
 
       // ⭐ Parent ka name lo
       // ⭐ FIX: Agar parent admin hai to prefix mat lagao
@@ -2218,7 +2237,7 @@ app.get(
     try {
       const allowedRoleFilter = req.user.role === "admin"
         ? ["semi_admin", "vendor", "seller", "super_ds", "distributor", "digital_marketing", "user"]
-        : ["vendor", "seller", "super_ds", "distributor", "digital_marketing", "user"]
+        : ["semi_admin", "vendor", "seller", "super_ds", "distributor", "digital_marketing", "user"]
 
       const users = await User.find({
         role: { $in: allowedRoleFilter }
@@ -2819,8 +2838,8 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
       err.status = 400
       throw err
     }
-    if (user.role === "semi_admin" && newParentUser.role !== "admin") {
-      const err = new Error("Semi-Admin hamesha Admin ke niche hi rahega.")
+    if (user.role === "semi_admin" && !["admin", "semi_admin"].includes(newParentUser.role)) {
+      const err = new Error("Semi-Admin hamesha Admin ya Semi-Admin ke niche hi rahega.")
       err.status = 400
       throw err
     }
@@ -2870,7 +2889,7 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
   }
 
   // Regenerate System ID under new parent
-  const parentName = newParentUser && newParentUser.role !== "admin" ? newParentUser.name : null
+  const parentName = newParentUser && !["admin", "semi_admin"].includes(newParentUser.role) ? newParentUser.name : null
   user.name = "__temp_rename__"
   await user.save()
 
@@ -2902,10 +2921,10 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
       return null
     }
 
-    const newDistDoc = await walkUpRole(user._id, ["distributor"], ["admin"])
+    const newDistDoc = await walkUpRole(user._id, ["distributor"], ["admin", "semi_admin"])
     const newDistId = newDistDoc?._id || null
     const newSellerDoc = user.role === "user"
-      ? await walkUpRole(user.parentId, ["seller", "super_ds"], ["admin", "distributor", "digital_marketing"])
+      ? await walkUpRole(user.parentId, ["seller", "super_ds"], ["admin", "semi_admin", "distributor", "digital_marketing"])
       : null
 
     await Order.updateMany(
@@ -3519,11 +3538,11 @@ app.post("/requests/approve/:id", protect, allowRoles("admin", "semi_admin"), as
     let actualParentId = request.requestedForId || request.requestedBy || null
     const effectiveRole = chosenOverrideRole || request.type
     if (effectiveRole === "semi_admin") {
-      const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
-        .sort({ createdAt: 1 })
-        .select("_id")
-        .lean()
-      if (rootAdmin?._id) actualParentId = rootAdmin._id
+      actualParentId = await resolveParentForNewMember({
+        reqUser: req.user,
+        requestedParentId: actualParentId,
+        targetRole: "semi_admin"
+      })
     }
 
     let parentName = null

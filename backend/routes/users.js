@@ -145,7 +145,7 @@ router.get("/tree", auth, async (req, res) => {
     const dmIds = new Set(allUsers.filter(u => u.role === "digital_marketing").map(u => String(u._id)))
     const users = allUsers.filter(u =>
       u.role !== "digital_marketing" &&
-      !(u.role === "user" && u.parentId && dmIds.has(String(u.parentId)))
+      !(u.parentId && dmIds.has(String(u.parentId)) && !["admin", "semi_admin"].includes(u.role))
     )
 
     const buildTree = (pid) =>
@@ -159,6 +159,34 @@ router.get("/tree", auth, async (req, res) => {
           role: u.role,
           children: buildTree(String(u._id))
         }))
+
+    const buildDmSubtree = (pid) =>
+      allUsers
+        .filter(u => String(u.parentId) === String(pid) && !["admin", "semi_admin", "digital_marketing"].includes(u.role))
+        .map(u => ({
+          id: String(u._id),
+          name: u.name,
+          fullName: u.fullName || "",
+          email: u.email || "",
+          role: u.role,
+          children: buildDmSubtree(String(u._id))
+        }))
+
+    const dmTrees = allUsers
+      .filter(u => u.role === "digital_marketing")
+      .map(dm => {
+        const children = buildDmSubtree(String(dm._id))
+        return {
+          id: String(dm._id),
+          name: dm.name,
+          fullName: dm.fullName || "",
+          email: dm.email || "",
+          role: "digital_marketing",
+          isRoutingDesk: true,
+          leadCount: children.length,
+          children
+        }
+      })
 
     /* ================= ADMIN ================= */
     if (["admin", "semi_admin"].includes(req.user.role)) {
@@ -184,7 +212,8 @@ router.get("/tree", auth, async (req, res) => {
       console.log("🌳 Admin topLevel:", topLevel.length)
       return res.json({
         success: true,
-        tree: [{ id: adminId || "admin", name: adminUser?.name || "Admin", fullName: adminUser?.fullName || "Administrator", role: "admin", children: topLevel }]
+        tree: [{ id: adminId || "admin", name: adminUser?.name || "Admin", fullName: adminUser?.fullName || "Administrator", role: "admin", children: topLevel }],
+        dmTrees
       })
     }
 
