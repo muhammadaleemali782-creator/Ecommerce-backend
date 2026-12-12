@@ -487,7 +487,7 @@ router.put("/admin-approve/:id", protect, allowRoles("admin", "semi_admin"), asy
       - Re-distributes PPC and sales to new seller & their chain
       - Updates order.sellerId, placedBy / onBehalfOf, and distributorId
 ═══════════════════════════════════════════════ */
-router.put("/change-seller/:id", protect, allowRoles("admin"), async (req, res) => {
+router.put("/change-seller/:id", protect, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
     const { newSellerId } = req.body
     if (!newSellerId) {
@@ -606,6 +606,24 @@ router.put("/change-seller/:id", protect, allowRoles("admin"), async (req, res) 
       .populate("distributorId", "name fullName email role phone")
 
     console.log(`✅ Order ${order._id} seller changed from ${oldSellerId} to ${newSeller._id} (${newSeller.name})`)
+
+    const actor = actorIdentity(req.user)
+    await logAudit({
+      category: "order",
+      action: "order_seller_changed",
+      summary: `${actor.actorName} changed seller on Order #${String(order._id).slice(-6)} to ${newSeller.fullName || newSeller.name} (${newSeller.name})`,
+      status: "approved",
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      targetUserId: newSeller._id,
+      targetUserName: newSeller.name,
+      amountRupees: Number(order.total || 0),
+      refModel: "Order",
+      refId: order._id,
+      before: { sellerId: oldSellerId ? String(oldSellerId) : null },
+      after: { sellerId: String(newSeller._id), sellerName: newSeller.name },
+    })
 
     res.json({
       success: true,

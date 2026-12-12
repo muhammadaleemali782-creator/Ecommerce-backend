@@ -420,9 +420,150 @@ const buildLedgerResponse = async ({ targetUserId, viewerRole, startDate, endDat
   }
 }
 
+const buildGlobalLedgerResponse = async ({ startDate, endDate, walletType }) => {
+  const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })
+    .sort({ createdAt: 1 })
+    .select("name fullName role companyWallet totalCompanyPPCEarned")
+    .lean()
+
+  const query = { orderId: { $ne: null }, status: { $ne: "rejected" } }
+  if (startDate || endDate) {
+    query.createdAt = {}
+    if (startDate) query.createdAt.$gte = new Date(startDate)
+    if (endDate) {
+      const e = new Date(endDate)
+      e.setHours(23, 59, 59, 999)
+      query.createdAt.$lte = e
+    }
+  }
+  if (walletType && walletType !== "all") {
+    query.walletType = walletType
+  }
+
+  const allRecords = await Commission.find(query)
+    .populate("fromUser", "name fullName role phone email")
+    .populate("toUser", "name fullName role")
+    .populate("orderId", "total subtotal discountTotal drpGrossTotal drpNetTotal status createdAt")
+    .sort({ createdAt: -1, level: 1 })
+    .limit(1000)
+    .lean()
+
+  const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
+  const orderMap = new Map()
+  const ledger = []
+
+  for (const r of allRecords) {
+    const ord = r.orderId
+    if (!ord?._id) continue
+    if (ord.status && ord.status !== "confirmed") continue
+    const oid = String(ord._id)
+    let entry = orderMap.get(oid)
+    const { slotLabel, reason } = describeSlot(r)
+    const slice = {
+      _id: r._id,
+      commissionType: r.commissionType || "ppc",
+      positionType: r.positionType || "direct",
+      slotLabel,
+      reason,
+      walletType: r.walletType,
+      percentageShare: r.percentageShare || 0,
+      ppcCount: r.ppcCount || 0,
+      rupeeValue: r.rupeeValue || r.amount || 0,
+      drpGross: r.drpGross || 0,
+      discountGiven: r.discountGiven || 0,
+      toUser: r.toUser ? {
+        _id: r.toUser._id,
+        name: r.toUser.name,
+        fullName: r.toUser.fullName || r.toUser.name,
+        role: r.toUser.role,
+      } : null,
+    }
+    if (!entry) {
+      entry = {
+        _id: `global_${oid}`,
+        date: ord.createdAt || r.createdAt,
+        isGlobalMerged: true,
+        commissionType: "global_merged",
+        ppcCount: 0,
+        ppcBaseRate: r.ppcBaseRate || 40,
+        percentageShare: 0,
+        rupeeValue: 0,
+        companyPPC: 0,
+        companyRupees: 0,
+        memberPPC: 0,
+        memberRupees: 0,
+        drpRupees: 0,
+        vendorRupees: 0,
+        slotCount: 0,
+        positionType: "global_merged",
+        walletType: "global",
+        isUserOrder: Boolean(r.isUserOrder),
+        fromUser: r.fromUser ? {
+          _id: r.fromUser._id,
+          name: r.fromUser.name,
+          fullName: r.fromUser.fullName || r.fromUser.name,
+          role: r.fromUser.role,
+          phone: r.fromUser.phone,
+        } : null,
+        order: {
+          _id: ord._id,
+          total: ord.total,
+          subtotal: ord.subtotal || ord.total,
+          discountTotal: ord.discountTotal || 0,
+          status: ord.status,
+        },
+        orderSplits: [],
+        chainInfo: r.chainInfo || {},
+      }
+      orderMap.set(oid, entry)
+      ledger.push(entry)
+    }
+    const rAmt = Number(r.rupeeValue || r.amount || 0)
+    const rPpc = Number(r.ppcCount || 0)
+    entry.orderSplits.push(slice)
+    entry.slotCount += 1
+    if (slice.commissionType === "company_ppc") {
+      entry.companyPPC = round2(entry.companyPPC + rPpc)
+      entry.companyRupees = round2(entry.companyRupees + rAmt)
+      entry.ppcCount = round2(entry.ppcCount + rPpc)
+      entry.rupeeValue = round2(entry.rupeeValue + rAmt)
+    } else if (slice.commissionType === "drp") {
+      entry.drpRupees = round2(entry.drpRupees + rAmt)
+      entry.memberRupees = round2(entry.memberRupees + rAmt)
+      entry.rupeeValue = round2(entry.rupeeValue + rAmt)
+    } else if (slice.commissionType === "vendor") {
+      entry.vendorRupees = round2(entry.vendorRupees + rAmt)
+    } else {
+      entry.memberPPC = round2(entry.memberPPC + rPpc)
+      entry.memberRupees = round2(entry.memberRupees + rAmt)
+      entry.ppcCount = round2(entry.ppcCount + rPpc)
+      entry.rupeeValue = round2(entry.rupeeValue + rAmt)
+    }
+  }
+
+  return {
+    success: true,
+    isGlobalView: true,
+    user: {
+      _id: rootAdmin?._id || null,
+      name: rootAdmin?.name || "Admin",
+      fullName: rootAdmin?.fullName || "Company Account",
+      role: "admin",
+      companyWallet: rootAdmin?.companyWallet || 0,
+      totalCompanyPPCEarned: rootAdmin?.totalCompanyPPCEarned || 0,
+    },
+    totalCount: ledger.length,
+    ledger,
+  }
+}
+
 router.get("/ledger", auth, allowRoles("distributor", "super_ds", "seller", "user", "admin", "semi_admin"), async (req, res) => {
   try {
-    const { startDate, endDate, walletType } = req.query
+    const { startDate, endDate, walletType, scope } = req.query
+    if (["admin", "semi_admin"].includes(req.user.role) && scope !== "company") {
+      const globalData = await buildGlobalLedgerResponse({ startDate, endDate, walletType })
+      return res.json(globalData)
+    }
     let effectiveTargetUserId = req.user.id
     if (req.user.role === "semi_admin") {
       const rootAdmin = await User.findOne({ role: "admin", isDeleted: { $ne: true } })

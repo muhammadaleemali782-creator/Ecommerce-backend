@@ -475,15 +475,41 @@ const run = async () => {
     assert(semiOrdAudit && semiOrdAudit.actorType === "semi_admin", "Semi-Admin order confirmation missing from AuditLog")
 
     const semiProfitStmt = await reqJson(baseUrl, "GET", "/api/ppc-settings/ledger", tokSemi)
+    const stage5Row = (semiProfitStmt.data?.ledger || []).find(l => String(l.order?._id) === String(orderId))
     assert(
       semiProfitStmt.status === 200 &&
+      semiProfitStmt.data?.isGlobalView === true &&
       semiProfitStmt.data?.user?.role === "admin" &&
       Array.isArray(semiProfitStmt.data?.ledger) &&
-      semiProfitStmt.data.ledger.some(l => String(l.order?._id) === String(semiOrdRes.data._id) && Array.isArray(l.orderSplits) && l.orderSplits.length > 0),
-      `Semi-Admin Profit Statement missing Company Account / orderSplits breakdown: ${JSON.stringify(semiProfitStmt.data?.user)}`
+      semiProfitStmt.data.ledger.some(l => String(l.order?._id) === String(semiOrdRes.data._id) && Array.isArray(l.orderSplits) && l.orderSplits.length > 0) &&
+      stage5Row &&
+      stage5Row.isGlobalMerged === true &&
+      stage5Row.vendorRupees > 0 &&
+      stage5Row.memberRupees > 0 &&
+      stage5Row.companyRupees > 0,
+      `Semi-Admin Global Merged Profit Statement failed: ${JSON.stringify({ role: semiProfitStmt.data?.user?.role, stage5Row })}`
     )
 
-    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin order approval, profit statement, product/invoice details & T&C telemetry verified!")
+    const companyOnlyStmt = await reqJson(baseUrl, "GET", "/api/ppc-settings/ledger?scope=company", tokSemi)
+    assert(
+      companyOnlyStmt.status === 200 &&
+      companyOnlyStmt.data?.isGlobalView !== true &&
+      (companyOnlyStmt.data?.ledger || []).every(l => l.commissionType === "company_ppc"),
+      "Company-only scope ledger failed"
+    )
+
+    const semiChangeSeller = await reqJson(baseUrl, "PUT", `/orders/change-seller/${semiOrdRes.data._id}`, tokSemi, {
+      newSellerId: dsReal._id,
+    })
+    assert(
+      semiChangeSeller.status === 200 &&
+      String(semiChangeSeller.data?.order?.sellerId?._id || semiChangeSeller.data?.order?.sellerId) === String(dsReal._id),
+      `Semi-Admin PUT /orders/change-seller failed (${semiChangeSeller.status}): ${JSON.stringify(semiChangeSeller.data)}`
+    )
+    const changeSellerAudit = await AuditLog.findOne({ refId: semiOrdRes.data._id, action: "order_seller_changed" }).lean()
+    assert(changeSellerAudit && changeSellerAudit.actorType === "semi_admin", "Semi-Admin change-seller missing from AuditLog")
+
+    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin order approval + change-seller, global profit statement, product/invoice details & T&C telemetry verified!")
 
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {
