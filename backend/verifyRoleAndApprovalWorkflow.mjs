@@ -362,7 +362,59 @@ const run = async () => {
     const dmTreeRes = await reqJson(baseUrl, "GET", "/users/tree", sign(dmDoc))
     assert(dmTreeRes.status === 200 && dmTreeRes.data.isRoutingOnly === true && dmTreeRes.data.tree.length === 0, "DM /users/tree must return empty routing-only tree")
 
-    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin under Admin, T&C telemetry & 1-line journey verified!")
+    const { shapeProductForRole, sanitizeOrderItemsForRole } = await mod("commission/ppcCommission.controller.js")
+    const approvedProdDoc = await Product.findById(prodCreated._id).lean()
+    const semiProd = shapeProductForRole(approvedProdDoc, "semi_admin", beforeSettings)
+    assert(
+      semiProd &&
+      semiProd.ppcReward === 2 &&
+      semiProd.vendorBasePrice === 400 &&
+      typeof semiProd.effectiveDrpType === "string" &&
+      typeof semiProd.effectiveDrpValue === "number" &&
+      typeof semiProd.effectiveDrpRupees === "number",
+      `shapeProductForRole(semi_admin) missing PPC/DRP/vendorBasePrice: ${JSON.stringify(semiProd)}`
+    )
+    const userProd = shapeProductForRole(approvedProdDoc, "user", beforeSettings)
+    assert(
+      userProd.ppcReward === undefined &&
+      userProd.effectiveDrpRupees === undefined &&
+      userProd.vendorBasePrice === undefined,
+      "shapeProductForRole(user) must still hide PPC/DRP/vendorBasePrice"
+    )
+    const confirmedOrdDoc = await Order.findById(orderId).lean()
+    const itemWithPpc = { ...(confirmedOrdDoc?.items?.[0] || {}), ppcReward: 2 }
+    const semiOrdItems = sanitizeOrderItemsForRole([itemWithPpc], "semi_admin")
+    const userOrdItems = sanitizeOrderItemsForRole([itemWithPpc], "user")
+    assert(
+      semiOrdItems?.[0]?.ppcReward === 2 &&
+      typeof semiOrdItems?.[0]?.drpGross === "number" &&
+      typeof semiOrdItems?.[0]?.drpNet === "number",
+      "sanitizeOrderItemsForRole(semi_admin) missing PPC/DRP details"
+    )
+    assert(
+      userOrdItems?.[0]?.ppcReward === undefined &&
+      userOrdItems?.[0]?.drpNet === undefined,
+      "sanitizeOrderItemsForRole(user) must still strip PPC/DRP details"
+    )
+    const semiOrdRes = await reqJson(baseUrl, "POST", "/orders", tokSemi, {
+      customerName: "Semi Test Buyer",
+      phone: "9876543210",
+      address: "Prayagraj",
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
+      items: [{ productId: prodCreated._id, qty: 1 }],
+    })
+    assert(semiOrdRes.status === 200 && semiOrdRes.data._id, `Semi-Admin POST /orders failed (${semiOrdRes.status})`)
+    createdOrderIds.push(semiOrdRes.data._id)
+    assert(
+      typeof semiOrdRes.data.items?.[0]?.drpGross === "number" &&
+      typeof semiOrdRes.data.items?.[0]?.drpNet === "number" &&
+      typeof semiOrdRes.data.drpGrossTotal === "number" &&
+      typeof semiOrdRes.data.drpNetTotal === "number",
+      "Semi-Admin POST /orders response stripped DRP item/order totals"
+    )
+
+    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin product/invoice details & T&C telemetry verified!")
 
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {

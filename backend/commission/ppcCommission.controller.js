@@ -198,9 +198,9 @@ export const resolveProductDRP = (product, settings = null) => {
 export const shapeProductForRole = (product, role, settings = null) => {
   if (!product) return product
   const obj = typeof product.toObject === "function" ? product.toObject() : { ...product }
-  if (role !== "admin") delete obj.vendorBasePrice
+  if (!["admin", "semi_admin"].includes(role)) delete obj.vendorBasePrice
 
-  if (role === "admin" || role === "seller" || role === "super_ds") {
+  if (["admin", "semi_admin", "seller", "super_ds"].includes(role)) {
     const drp = resolveProductDRP(obj, settings)
     obj.effectiveDrpType   = drp.drpType
     obj.effectiveDrpValue  = drp.drpValue
@@ -230,7 +230,7 @@ export const shapeProductForRole = (product, role, settings = null) => {
 }
 
 export const sanitizeOrderItemsForRole = (items, role) => {
-  if (!Array.isArray(items) || role === "admin") return items
+  if (!Array.isArray(items) || ["admin", "semi_admin"].includes(role)) return items
   const hidePPC = role === "seller" || role === "user"
   const hideDRP = !["seller", "super_ds"].includes(role)
   return items.map((item) => {

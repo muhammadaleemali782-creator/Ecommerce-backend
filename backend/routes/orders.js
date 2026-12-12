@@ -277,7 +277,7 @@ router.post("/", protect, async (req, res) => {
 
     const safeOrder = populatedOrder || (typeof order.toObject === "function" ? order.toObject() : order)
     safeOrder.items = sanitizeOrderItemsForRole(safeOrder.items, me.role)
-    if (!["admin", "seller", "super_ds"].includes(me.role)) {
+    if (!["admin", "semi_admin", "seller", "super_ds"].includes(me.role)) {
       delete safeOrder.drpGrossTotal
       delete safeOrder.drpNetTotal
     }

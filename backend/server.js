@@ -4567,7 +4567,7 @@ app.get("/api/invoice/:orderId", protect, async (req, res) => {
       .lean()
     if (!order) return res.status(404).json({ message: "Order not found" })
     order.items = sanitizeOrderItemsForRole(order.items, req.user.role)
-    if (!["admin", "seller", "super_ds"].includes(req.user.role)) {
+    if (!["admin", "semi_admin", "seller", "super_ds"].includes(req.user.role)) {
       delete order.drpGrossTotal
       delete order.drpNetTotal
     }
