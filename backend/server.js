@@ -128,7 +128,7 @@ const getAllowedCreationRoles = (actorUser, settings, { includeSuperDSForAdmin =
       : ["vendor", "distributor", "digital_marketing", "seller", "user"]
   }
   if (actorUser.role === "semi_admin") {
-    return ["semi_admin", "vendor", "distributor", "super_ds", "seller", "user"]
+    return ["semi_admin", "vendor", "distributor", "super_ds", "digital_marketing", "seller", "user"]
   }
   const controls = settings?.creationControls || {}
   const allowUser = controls.allowAnyUserCreateUser !== false && actorUser.canCreateUsers !== false
@@ -137,6 +137,7 @@ const getAllowedCreationRoles = (actorUser, settings, { includeSuperDSForAdmin =
 }
 
 const resolveParentForNewMember = async ({ reqUser, requestedParentId, targetRole }) => {
+  if (["digital_marketing", "vendor"].includes(targetRole)) return null
   if (targetRole === "semi_admin") {
     if (requestedParentId && mongoose.Types.ObjectId.isValid(requestedParentId)) {
       const candidate = await User.findById(requestedParentId).select("_id role isDeleted").lean()
