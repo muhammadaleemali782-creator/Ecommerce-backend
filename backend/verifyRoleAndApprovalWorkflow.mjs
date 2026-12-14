@@ -19,7 +19,7 @@ const { default: Commission } = await mod("commission/commission.model.js")
 const { default: PPCSettings } = await mod("models/PPCSettings.js")
 const { default: Notification } = await mod("models/Notification.js")
 const { default: AuditLog } = await mod("models/AuditLog.js")
-const { default: RoyaltyPool } = await mod("models/RoyaltyPool.js")
+const { RoyaltyPool } = await mod("models/RoyaltyPool.js")
 const { buildFullAuditHistory } = await mod("services/historyService.js")
 const { generateUserId, hasMatchingRoleId } = await mod("utils/generateUserId.js")
 
@@ -70,6 +70,7 @@ const run = async () => {
   const createdUserIds = []
   const createdProductIds = []
   const createdOrderIds = []
+  const beforePool = await RoyaltyPool.getPool().then((p) => p.toObject())
   const beforeAdmin = await User.findOne({ role: "admin" }).sort({ createdAt: 1 }).select("_id companyWallet totalCompanyPPCEarned").lean()
   const beforeSettings = await PPCSettings.getSettings()
   const origDrpVal = beforeSettings.drpDefaultValue
@@ -509,7 +510,28 @@ const run = async () => {
     const changeSellerAudit = await AuditLog.findOne({ refId: semiOrdRes.data._id, action: "order_seller_changed" }).lean()
     assert(changeSellerAudit && changeSellerAudit.actorType === "semi_admin", "Semi-Admin change-seller missing from AuditLog")
 
-    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin order approval + change-seller, global profit statement, product/invoice details & T&C telemetry verified!")
+    const [testPpcComms, royaltyStatusRes, distWalletRes] = await Promise.all([
+      Commission.find({ orderId: { $in: createdOrderIds }, commissionType: { $in: ["ppc", "company_ppc"] }, status: { $ne: "rejected" } }).select("ppcCount").lean(),
+      reqJson(baseUrl, "GET", "/api/royalty/status", tokSemi),
+      reqJson(baseUrl, "GET", "/api/ppc-settings/distribution-wallet", tokSemi),
+    ])
+    const expectedTestPpc = Math.round(testPpcComms.reduce((s, c) => s + Number(c.ppcCount || 0), 0) * 100) / 100
+    const royaltyTotalPpc = Number(royaltyStatusRes.data?.currentCycle?.totalCompanyPPC || 0)
+    const royaltyPoolRs = Number(royaltyStatusRes.data?.currentCycle?.accumulatedPoolRupees || 0)
+    const walletOpenPpc = Number(distWalletRes.data?.closing?.openCycleTotalPPC || 0)
+    const walletOpenRs = Number(distWalletRes.data?.closing?.openCyclePoolRupees || 0)
+    assert(
+      royaltyStatusRes.status === 200 &&
+      distWalletRes.status === 200 &&
+      expectedTestPpc > 0 &&
+      royaltyTotalPpc >= expectedTestPpc &&
+      royaltyPoolRs > 0 &&
+      walletOpenPpc === royaltyTotalPpc &&
+      walletOpenRs === royaltyPoolRs,
+      `Royalty/Distribution Wallet PPC sync mismatch: ${JSON.stringify({ expectedTestPpc, royaltyTotalPpc, royaltyPoolRs, walletOpenPpc, walletOpenRs })}`
+    )
+
+    console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin order approval + change-seller, global profit statement, royalty/distribution-wallet PPC sync, product/invoice details & T&C telemetry verified!")
 
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {
@@ -541,6 +563,14 @@ const run = async () => {
         $set: {
           companyWallet: beforeAdmin.companyWallet || 0,
           totalCompanyPPCEarned: beforeAdmin.totalCompanyPPCEarned || 0,
+        }
+      })
+    }
+    if (beforePool?._id) {
+      await RoyaltyPool.findByIdAndUpdate(beforePool._id, {
+        $set: {
+          currentCycle: beforePool.currentCycle,
+          lastDistributedAt: beforePool.lastDistributedAt ?? null,
         }
       })
     }

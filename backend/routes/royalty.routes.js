@@ -1,7 +1,7 @@
 import express from "express"
 import protect from "../middleware/auth.js"
 import allowRoles from "../middleware/allowRoles.js"
-import { RoyaltyPool, RoyaltyDistribution } from "../models/RoyaltyPool.js"
+import { RoyaltyPool, RoyaltyDistribution, syncRoyaltyCycleFromCommissions } from "../models/RoyaltyPool.js"
 import User from "../models/User.js"
 import PPCSettings from "../models/PPCSettings.js"
 import Commission from "../commission/commission.model.js"
@@ -20,33 +20,10 @@ router.get("/status", protect, allowRoles("admin", "semi_admin", "distributor"),
     const distributors = await User.find({ role: "distributor", isDeleted: { $ne: true }, isBlocked: { $ne: true } })
       .select("name fullName email phone distributorWallet sellerWallet createdAt")
 
-    // Accurately sync total company PPC from actual company distributor PPC commissions in current cycle
-    const cycleStart = pool.currentCycle?.startDate || new Date(0)
-    const distComms = await Commission.aggregate([
-      {
-        $match: {
-          positionType: "distributor",
-          commissionType: { $nin: ["drp", "vendor", "company_ppc"] },
-          createdAt: { $gte: cycleStart }
-        }
-      },
-      { $group: { _id: null, totalPPC: { $sum: "$ppcCount" } } }
-    ])
-    const totalPPC = Number(distComms[0]?.totalPPC || 0)
-    pool.currentCycle.totalCompanyPPC = totalPPC
-    const rsPerPPC = pool.poolMultiplier ?? 10
-    const poolRupees = totalPPC * rsPerPPC
-    const poolPPC = rate > 0 ? (poolRupees / rate) : 0
+    const { totalPPC, rsPerPPC, poolRupees, poolPPC } = await syncRoyaltyCycleFromCommissions(pool, Commission, rate)
     const distCount = distributors.length
     const shareRupees = distCount > 0 ? (poolRupees / distCount) : 0
     const sharePPC = distCount > 0 ? (poolPPC / distCount) : 0
-
-    // Keep pool in sync
-    if (pool.currentCycle.accumulatedPoolRupees !== poolRupees || pool.currentCycle.accumulatedPoolPPC !== poolPPC) {
-      pool.currentCycle.accumulatedPoolRupees = poolRupees
-      pool.currentCycle.accumulatedPoolPPC = poolPPC
-      await pool.save()
-    }
 
     // Distributor's own past royalty history
     let myHistory = []
@@ -114,21 +91,7 @@ export const executeRoyaltyDisbursement = async ({ disbursedBy = null }) => {
     throw new Error("No active distributors found to disburse royalty.")
   }
 
-  const cycleStart = pool.currentCycle?.startDate || new Date(0)
-  const distComms = await Commission.aggregate([
-    {
-      $match: {
-        positionType: "distributor",
-        commissionType: { $nin: ["drp", "vendor", "company_ppc"] },
-        createdAt: { $gte: cycleStart }
-      }
-    },
-    { $group: { _id: null, totalPPC: { $sum: "$ppcCount" } } }
-  ])
-  const totalPPC = Number(distComms[0]?.totalPPC || 0)
-  pool.currentCycle.totalCompanyPPC = totalPPC
-  const rsPerPPC = pool.poolMultiplier ?? 10
-  const poolRupees = totalPPC * rsPerPPC
+  const { totalPPC, poolRupees } = await syncRoyaltyCycleFromCommissions(pool, Commission, rate)
 
   if (poolRupees <= 0) {
     throw new Error("Accumulated royalty pool is zero. No turnover to distribute yet.")

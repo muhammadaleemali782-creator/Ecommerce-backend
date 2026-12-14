@@ -656,13 +656,14 @@ router.get("/company-account", auth, allowRoles("admin", "semi_admin"), async (r
 // Distribution Wallet (DPC Daily / DPM Monthly / DPQ Quarterly Point Counters) & Closing Profit Summary
 router.get("/distribution-wallet", auth, allowRoles("admin", "semi_admin"), async (req, res) => {
   try {
-    const [settings, { RoyaltyPool, RoyaltyDistribution }, ProductMod] = await Promise.all([
+    const [settings, { RoyaltyPool, RoyaltyDistribution, syncRoyaltyCycleFromCommissions }, ProductMod] = await Promise.all([
       PPCSettings.getSettings(),
       import("../models/RoyaltyPool.js"),
       import("../models/Product.js"),
     ])
     const Product = ProductMod.default
     const pool = await RoyaltyPool.getPool()
+    await syncRoyaltyCycleFromCommissions(pool, Commission, Number(settings.basePPCValue || 40))
 
     const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
     const istNow = new Date(Date.now() + IST_OFFSET_MS)
