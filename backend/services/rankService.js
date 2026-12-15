@@ -258,7 +258,7 @@ export const applyRankTransition = async (user, targetRole, { isDowngrade = fals
   const prevRole = user.role
   const now = new Date()
   const oldName = user.name
-  const shouldRename = prevRole !== targetRole || !hasMatchingRoleId(oldName, targetRole)
+  const shouldRename = !hasMatchingRoleId(oldName, targetRole)
 
   let newName = oldName
   if (shouldRename && ["user", "seller", "super_ds", "distributor", "digital_marketing"].includes(targetRole)) {

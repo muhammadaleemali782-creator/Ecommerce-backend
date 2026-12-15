@@ -107,7 +107,7 @@ import crypto from "crypto"
 import orderRoutes from "./routes/orders.js"
 import usersRoutes from "./routes/users.js"   // ⭐ EXACT PATH
 import userIdRoutes from "./routes/userIdRoutes.js"
-import { generateUserId } from "./utils/generateUserId.js"
+import { generateUserId, hasMatchingRoleId } from "./utils/generateUserId.js"
 
 // ⭐ NEW PPC SYSTEM IMPORTS
 import withdrawalRoutes from "./routes/withdrawal.routes.js"
@@ -2889,21 +2889,25 @@ const reassignUserParent = async ({ user, newParentId, actorRole = "admin", acto
     }
   }
 
-  // Regenerate System ID under new parent
-  const parentName = newParentUser && !["admin", "semi_admin"].includes(newParentUser.role) ? newParentUser.name : null
-  user.name = "__temp_rename__"
+  // Keep permanent EV / SA System ID across re-parenting; only generate if missing or non-matching legacy ID
+  let newName = oldName
+  if (!hasMatchingRoleId(oldName, user.role)) {
+    const parentName = newParentUser && !["admin", "semi_admin"].includes(newParentUser.role) ? newParentUser.name : null
+    user.name = "__temp_rename__"
+    await user.save()
+
+    newName = await generateUserId(user.role, User, parentName)
+    user.name = newName
+  }
   await user.save()
 
-  const newName = await generateUserId(user.role, User, parentName)
-  user.name = newName
-  await user.save()
-  console.log(`✅ Name changed: ${oldName} → ${newName}`)
-
-  // Sync new System ID to EDUCA Mail (keep existing password hash + email)
-  try {
-    await provisionMailbox({ identifier: newName, passwordHash: user.password })
-  } catch (mailErr) {
-    console.warn("Mailbox rename sync notice:", mailErr.message)
+  if (newName !== oldName) {
+    console.log("Name changed:", oldName, "->", newName)
+    try {
+      await provisionMailbox({ identifier: newName, passwordHash: user.password })
+    } catch (mailErr) {
+      console.warn("Mailbox rename sync notice:", mailErr.message)
+    }
   }
 
   // Update pending orders' distributorId (and sellerId if user had orders placed while under DM)

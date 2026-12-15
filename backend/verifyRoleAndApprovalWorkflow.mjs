@@ -76,27 +76,36 @@ const run = async () => {
   const origDrpVal = beforeSettings.drpDefaultValue
 
   try {
-    console.log("1. Testing ID generation for semi_admin & vendor...")
-    const saId = await generateUserId("semi_admin", User)
-    const vnId = await generateUserId("vendor", User)
+    console.log("1. Testing ID generation for SA (semi_admin) & EV (all other roles)...")
+    const [saId, vnId, dmGenId, dbGenId, dsGenId, usGenId] = await Promise.all([
+      generateUserId("semi_admin", User),
+      generateUserId("vendor", User),
+      generateUserId("digital_marketing", User),
+      generateUserId("distributor", User),
+      generateUserId("seller", User),
+      generateUserId("user", User),
+    ])
     assert(hasMatchingRoleId(saId, "semi_admin") && /^SA\d+$/.test(saId), `Expected SAxxx, got ${saId}`)
-    assert(hasMatchingRoleId(vnId, "vendor") && /^VN\d+$/.test(vnId), `Expected VNxxx, got ${vnId}`)
-    console.log("   OK:", saId, vnId)
+    for (const [roleTag, genId] of [["vendor", vnId], ["digital_marketing", dmGenId], ["distributor", dbGenId], ["seller", dsGenId], ["user", usGenId]]) {
+      assert(hasMatchingRoleId(genId, roleTag) && /^EV\d+$/.test(genId), `Expected EVxxx for ${roleTag}, got ${genId}`)
+    }
+    assert(new Set([vnId, dmGenId, dbGenId, dsGenId, usGenId]).size === 5, "Concurrent EV ID reservation collision detected")
+    console.log("   OK:", saId, vnId, dmGenId, dbGenId, dsGenId, usGenId)
 
     const ts = Date.now()
     const [adminDoc, semiDoc, vendorDoc, distDoc] = await Promise.all([
       User.findById(beforeAdmin._id),
       User.create({ name: saId, fullName: "Test SemiAdmin", email: `test_sa_${ts}@test.local`, password: "x", role: "semi_admin" }),
       User.create({ name: vnId, fullName: "Test Vendor", email: `test_vn_${ts}@test.local`, password: "x", role: "vendor", isVendor: true }),
-      User.create({ name: `DB999${ts % 100}`, fullName: "Test Dist", email: `test_db_${ts}@test.local`, password: "x", role: "distributor" }),
+      User.create({ name: `EV999${ts % 100}`, fullName: "Test Dist", email: `test_db_${ts}@test.local`, password: "x", role: "distributor" }),
     ])
     createdUserIds.push(semiDoc._id, vendorDoc._id, distDoc._id)
 
     const dsReal = await User.create({
-      name: `${distDoc.name}/DS999`, fullName: "Test DS", email: `test_ds_${ts}@test.local`, password: "x", role: "seller", parentId: distDoc._id
+      name: `EV998${ts % 100}`, fullName: "Test DS", email: `test_ds_${ts}@test.local`, password: "x", role: "seller", parentId: distDoc._id
     })
     const custReal = await User.create({
-      name: `${distDoc.name}/DS999/US999`, fullName: "Test Customer", email: `test_us_${ts}@test.local`, password: "x", role: "user", parentId: dsReal._id
+      name: `EV997${ts % 100}`, fullName: "Test Customer", email: `test_us_${ts}@test.local`, password: "x", role: "user", parentId: dsReal._id
     })
     createdUserIds.push(dsReal._id, custReal._id)
 
@@ -180,9 +189,15 @@ const run = async () => {
     const adminRankBlock = await reqJson(baseUrl, "PUT", `/api/rank/admin/set-role/${adminDoc._id}`, tokSemi, { targetRole: "user" })
     assert(adminRankBlock.status === 400, `Semi-Admin must not demote Admin (got ${adminRankBlock.status})`)
 
-    // Test Semi-Admin role conversion US -> DS
+    // Test Semi-Admin role conversion US -> DS (EV ID stays permanent!)
+    const prevCustName = custReal.name
     const convertRes = await reqJson(baseUrl, "PUT", `/api/rank/admin/set-role/${custReal._id}`, tokSemi, { targetRole: "seller" })
-    assert(convertRes.status === 200 && convertRes.data.user?.role === "seller", "Semi-Admin role conversion failed")
+    assert(
+      convertRes.status === 200 &&
+      convertRes.data.user?.role === "seller" &&
+      convertRes.data.user?.name === prevCustName,
+      `Semi-Admin role conversion or EV ID retention failed: ${JSON.stringify(convertRes.data)}`
+    )
     console.log("   OK: Semi-Admin workflows + DPC/DPM/DPQ passed")
 
     console.log("5. Testing 4-Stage Final Order Approval Flow (Placed -> Dist -> Vendor -> Admin)...")
