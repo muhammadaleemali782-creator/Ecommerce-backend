@@ -92,17 +92,9 @@ router.post("/", protect, async (req, res) => {
       return res.status(400).json({ msg: termsError, message: termsError })
     }
 
-    // ✅ BLOCK: Distributor apne liye order nahi laga sakta (bina selection ke)
-    if (me.role === "distributor" && !behalfUser) {
-      return res.status(403).json({
-        msg: "Distributor apne liye order nahi laga sakta — kisi seller ya user ko select karo."
-      })
-    }
-
-    // ✅ BLOCK: Distributor kisi doosre distributor ke liye order nahi laga sakta
     if (me.role === "distributor" && behalfUser && behalfUser.role === "distributor") {
       return res.status(403).json({
-        msg: "Distributor ke liye order nahi lagaya ja sakta — sirf seller ya user ke liye laga sakte hain."
+        msg: "Kisi doosre Distributor ke liye order nahi lagaya ja sakta — apne liye ya apne seller/user ke liye lagayein."
       })
     }
 
@@ -141,7 +133,7 @@ router.post("/", protect, async (req, res) => {
     } : { placedById: me._id, placedByName: me.name, placedByRole: me.role }
 
     // ── Server-verified item pricing, per-product DRP & DS/Super DS Customer Discount ──
-    const canGiveDiscount = ["seller", "super_ds"].includes(me.role)
+    const canGiveDiscount = ["seller", "super_ds", "distributor"].includes(me.role)
     const rawItems = Array.isArray(orderBody.items) ? orderBody.items : []
     let sanitizedItems = rawItems
     let subtotal = Number(orderBody.total || 0)
@@ -277,7 +269,7 @@ router.post("/", protect, async (req, res) => {
 
     const safeOrder = populatedOrder || (typeof order.toObject === "function" ? order.toObject() : order)
     safeOrder.items = sanitizeOrderItemsForRole(safeOrder.items, me.role)
-    if (!["admin", "semi_admin", "seller", "super_ds"].includes(me.role)) {
+    if (!["admin", "semi_admin", "seller", "super_ds", "distributor"].includes(me.role)) {
       delete safeOrder.drpGrossTotal
       delete safeOrder.drpNetTotal
     }
@@ -569,15 +561,15 @@ router.put("/change-seller/:id", protect, allowRoles("admin", "semi_admin"), asy
     // ── 2. UPDATE ORDER SELLER AND HIERARCHY ──
     order.sellerId = newSeller._id
 
-    // If placedById was old seller or placedBy was seller/super_ds role, update to new seller
-    if (!order.placedById || String(order.placedById) === String(oldSellerId) || ["seller", "super_ds"].includes(order.placedByRole)) {
+    // If placedById was old seller or placedBy was seller/super_ds/distributor role, update to new seller
+    if (!order.placedById || String(order.placedById) === String(oldSellerId) || ["seller", "super_ds", "distributor"].includes(order.placedByRole)) {
       order.placedById   = newSeller._id
       order.placedByName = newSeller.name
       order.placedByRole = newSeller.role
     }
 
     // If onBehalfOfId was old seller, update to new seller
-    if (String(order.onBehalfOfId) === String(oldSellerId) || ["seller", "super_ds"].includes(order.onBehalfOfRole)) {
+    if (String(order.onBehalfOfId) === String(oldSellerId) || ["seller", "super_ds", "distributor"].includes(order.onBehalfOfRole)) {
       order.onBehalfOfId   = newSeller._id
       order.onBehalfOfName = newSeller.name
       order.onBehalfOfRole = newSeller.role

@@ -8,6 +8,7 @@ import PPCSettings from "../models/PPCSettings.js"
 import User from "../models/User.js"
 import Commission from "../commission/commission.model.js"
 import { logAudit } from "../models/AuditLog.js"
+import { computeWalletAccess } from "../commission/ppcCommission.controller.js"
 
 const router = express.Router()
 
@@ -73,6 +74,27 @@ router.post("/request", auth, allowRoles("vendor", "distributor", "super_ds", "s
 
     if (walletType === "vendorWallet" && user.role !== "vendor" && !user.isVendor && !(user.vendorWallet > 0)) {
       return res.status(403).json({ message: "Vendor access required to withdraw from vendorWallet" })
+    }
+
+    const teamCount = user.role === "super_ds"
+      ? await User.countDocuments({ parentId: user._id, isDeleted: { $ne: true } })
+      : 0
+    const access = computeWalletAccess(user.role, teamCount)
+    if (walletType === "drpWallet" && !access.drp) {
+      return res.status(403).json({ message: "Direct Retail Profit (DRP) aapke current rank par locked hai." })
+    }
+    if (walletType === "userWalletAsSeller" && !access.dsp) {
+      return res.status(403).json({ message: "Direct Selling Profit (DSP) locked hai — Super DS ya Distributor banne par unlock hoga." })
+    }
+    if (walletType === "sellerWalletAsSeller" && !access.dtp) {
+      return res.status(403).json({
+        message: user.role === "super_ds"
+          ? "Direct Team Profit (DTP) locked hai — team me kam se kam 1 member join hone par unlock hoga."
+          : "Direct Team Profit (DTP) locked hai — Super DS + Team ya Distributor rank par unlock hoga."
+      })
+    }
+    if (["sellerWallet", "royaltyWallet", "distributorWallet"].includes(walletType) && !access.dp) {
+      return res.status(403).json({ message: "Distributorship Profit (DP) locked hai — Distributor banne par unlock hoga." })
     }
 
     const balance = Number(user[walletType] || 0)
@@ -141,14 +163,12 @@ router.post("/request", auth, allowRoles("vendor", "distributor", "super_ds", "s
     const webhookUrl = settings?.googleSheetWebhookUrl || process.env.GOOGLE_SHEET_WEBHOOK_URL
     if (webhookUrl) {
       const originWallet = 
-        walletType === "royaltyWallet" ? "Royalty Cash Wallet" :
-        walletType === "drpWallet" ? "DRP Cash Wallet" :
-        walletType === "vendorWallet" ? "Vendor Cash Wallet" :
-        walletType === "userWalletAsSeller" ? "Direct PPC Wallet" :
-        walletType === "sellerWalletAsSeller" ? "Team PPC Wallet" :
-        walletType === "sellerWallet" ? "Distributor Seller Wallet" :
-        walletType === "distSellerWallet" ? "Distributor's Direct Seller Wallet" :
-        walletType === "distributorWallet" ? "Distributor Wallet" : walletType
+        walletType === "drpWallet" ? "Direct Retail Profit (DRP)" :
+        walletType === "userWalletAsSeller" || walletType === "userWallet" ? "Direct Selling Profit (DSP)" :
+        walletType === "sellerWalletAsSeller" ? "Direct Team Profit (DTP)" :
+        walletType === "sellerWallet" || walletType === "distSellerWallet" || walletType === "distributorWallet" ? "Distributorship Profit (DP)" :
+        walletType === "royaltyWallet" ? "Distributorship Profit (DP) - Royalty" :
+        walletType === "vendorWallet" ? "Vendor Cash Wallet" : walletType
 
       try {
         const controller = new AbortController()

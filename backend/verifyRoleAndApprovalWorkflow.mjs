@@ -20,9 +20,12 @@ const { default: PPCSettings } = await mod("models/PPCSettings.js")
 const { default: Notification } = await mod("models/Notification.js")
 const { default: AuditLog } = await mod("models/AuditLog.js")
 const { RoyaltyPool } = await mod("models/RoyaltyPool.js")
+const { default: WithdrawalRequest } = await mod("models/WithdrawalRequest.js")
 const { buildFullAuditHistory } = await mod("services/historyService.js")
 const { generateUserId, hasMatchingRoleId } = await mod("utils/generateUserId.js")
 
+const { default: protect } = await mod("middleware/auth.js")
+const { getMyPPCWallet } = await mod("commission/ppcCommission.controller.js")
 const { default: vendorRoutes } = await mod("routes/vendor.routes.js")
 const { default: orderRoutes } = await mod("routes/orders.js")
 const { default: ppcSettingsRoutes } = await mod("routes/ppcSettings.routes.js")
@@ -33,6 +36,7 @@ const { default: userRoutes } = await mod("routes/users.js")
 
 const app = express()
 app.use(express.json())
+app.get("/api/ppc/wallet/me", protect, getMyPPCWallet)
 app.use("/api/vendor", vendorRoutes)
 app.use("/orders", orderRoutes)
 app.use("/api/ppc-settings", ppcSettingsRoutes)
@@ -548,8 +552,138 @@ const run = async () => {
 
     console.log("   OK: Digital Marketing isolated in /users/tree, Semi-Admin order approval + change-seller, global profit statement, royalty/distribution-wallet PPC sync, product/invoice details & T&C telemetry verified!")
 
+    console.log("9. Testing Unified 4-Wallet Lock/Unlock Matrix & Distributor Direct Ordering...")
+    const wDist = await User.create({
+      name: `EV881${ts % 100}`, fullName: "Unified Dist", email: `test_wdist_${ts}@test.local`, password: "x", role: "distributor"
+    })
+    const wSds = await User.create({
+      name: `EV882${ts % 100}`, fullName: "Unified SuperDS", email: `test_wsds_${ts}@test.local`, password: "x", role: "super_ds", parentId: wDist._id,
+      drpWallet: 100, userWalletAsSeller: 5, sellerWalletAsSeller: 5, sellerWallet: 5,
+    })
+    const wDs = await User.create({
+      name: `EV883${ts % 100}`, fullName: "Unified DS", email: `test_wds_${ts}@test.local`, password: "x", role: "seller", parentId: wDist._id,
+      drpWallet: 200, userWalletAsSeller: 5,
+    })
+    createdUserIds.push(wDist._id, wSds._id, wDs._id)
+    const tokWDist = sign(wDist)
+    const tokWSds = sign(wSds)
+    const tokWDs = sign(wDs)
+
+    // 9a. DS (seller): only DRP unlocked; DSP/DTP/DP locked
+    const dsWalletRes = await reqJson(baseUrl, "GET", "/api/ppc/wallet/me", tokWDs)
+    assert(
+      dsWalletRes.status === 200 &&
+      JSON.stringify(Object.keys(dsWalletRes.data?.wallets || {})) === JSON.stringify(["drp", "dsp", "dtp", "dp"]) &&
+      dsWalletRes.data.wallets.drp.unlocked === true &&
+      dsWalletRes.data.wallets.dsp.unlocked === false &&
+      dsWalletRes.data.wallets.dtp.unlocked === false &&
+      dsWalletRes.data.wallets.dp.unlocked === false,
+      `DS 4-wallet lock matrix mismatch: ${JSON.stringify(dsWalletRes.data?.wallets)}`
+    )
+    const dsLockedWithdraw = await reqJson(baseUrl, "POST", "/api/withdrawals/request", tokWDs, {
+      walletType: "userWalletAsSeller", amount: 2, paymentMethod: "upi", paymentDetails: "ds@upi"
+    })
+    assert(dsLockedWithdraw.status === 403, `Expected 403 on DS withdrawing locked DSP wallet, got ${dsLockedWithdraw.status}`)
+    const dsDrpWithdraw = await reqJson(baseUrl, "POST", "/api/withdrawals/request", tokWDs, {
+      walletType: "drpWallet", amount: 10, paymentMethod: "upi", paymentDetails: "ds@upi"
+    })
+    assert([200, 201].includes(dsDrpWithdraw.status), `Expected 200/201 on DS withdrawing unlocked DRP wallet, got ${dsDrpWithdraw.status}`)
+
+    // 9b. Super DS with 0 downline: DRP + DSP unlocked; DTP + DP locked
+    const sds0WalletRes = await reqJson(baseUrl, "GET", "/api/ppc/wallet/me", tokWSds)
+    assert(
+      sds0WalletRes.status === 200 &&
+      sds0WalletRes.data.teamCount === 0 &&
+      sds0WalletRes.data.wallets.drp.unlocked === true &&
+      sds0WalletRes.data.wallets.dsp.unlocked === true &&
+      sds0WalletRes.data.wallets.dtp.unlocked === false &&
+      sds0WalletRes.data.wallets.dp.unlocked === false,
+      `Super DS (0 team) 4-wallet matrix mismatch: ${JSON.stringify(sds0WalletRes.data?.wallets)}`
+    )
+    const sds0DtpWithdraw = await reqJson(baseUrl, "POST", "/api/withdrawals/request", tokWSds, {
+      walletType: "sellerWalletAsSeller", amount: 2, paymentMethod: "upi", paymentDetails: "sds@upi"
+    })
+    assert(sds0DtpWithdraw.status === 403, `Expected 403 on Super DS (0 team) withdrawing locked DTP wallet, got ${sds0DtpWithdraw.status}`)
+
+    // 9c. Add 1 downline member under Super DS -> DTP auto-unlocks, DP stays locked
+    const wSdsChild = await User.create({
+      name: `EV884${ts % 100}`, fullName: "SuperDS Team Child", email: `test_wsdschild_${ts}@test.local`, password: "x", role: "user", parentId: wSds._id
+    })
+    createdUserIds.push(wSdsChild._id)
+    const sds1WalletRes = await reqJson(baseUrl, "GET", "/api/ppc/wallet/me", tokWSds)
+    assert(
+      sds1WalletRes.status === 200 &&
+      sds1WalletRes.data.teamCount === 1 &&
+      sds1WalletRes.data.wallets.drp.unlocked === true &&
+      sds1WalletRes.data.wallets.dsp.unlocked === true &&
+      sds1WalletRes.data.wallets.dtp.unlocked === true &&
+      sds1WalletRes.data.wallets.dp.unlocked === false,
+      `Super DS (1 team) auto-unlock DTP mismatch: ${JSON.stringify(sds1WalletRes.data?.wallets)}`
+    )
+    const sds1DpWithdraw = await reqJson(baseUrl, "POST", "/api/withdrawals/request", tokWSds, {
+      walletType: "sellerWallet", amount: 2, paymentMethod: "upi", paymentDetails: "sds@upi"
+    })
+    assert(sds1DpWithdraw.status === 403, `Expected 403 on Super DS withdrawing locked DP wallet, got ${sds1DpWithdraw.status}`)
+    const sds1DtpWithdraw = await reqJson(baseUrl, "POST", "/api/withdrawals/request", tokWSds, {
+      walletType: "sellerWalletAsSeller", amount: 2, paymentMethod: "upi", paymentDetails: "sds@upi"
+    })
+    assert([200, 201].includes(sds1DtpWithdraw.status), `Expected 200/201 on Super DS (1 team) withdrawing unlocked DTP wallet, got ${sds1DtpWithdraw.status}`)
+
+    // 9d. Distributor: all 4 wallets unlocked + no legacy keys in wallets + direct retail order earns DRP + DSP + DP
+    const wDistWalletRes = await reqJson(baseUrl, "GET", "/api/ppc/wallet/me", tokWDist)
+    assert(
+      wDistWalletRes.status === 200 &&
+      JSON.stringify(Object.keys(wDistWalletRes.data?.wallets || {})) === JSON.stringify(["drp", "dsp", "dtp", "dp"]) &&
+      ["drp", "dsp", "dtp", "dp"].every(k => wDistWalletRes.data.wallets[k].unlocked === true && wDistWalletRes.data.wallets[k].withdrawable === true),
+      `Distributor 4-wallet unlock matrix mismatch: ${JSON.stringify(wDistWalletRes.data?.wallets)}`
+    )
+
+    const wProd = await Product.create({
+      title: `TEST UNIFIED 4W ${ts}`,
+      price: 1000,
+      mrp: 1200,
+      ppcReward: 3,
+      drpType: "percent",
+      drpValue: 10,
+      vendorStatus: "approved",
+      isActive: true,
+    })
+    createdProductIds.push(wProd._id)
+
+    const distSelfOrderRes = await reqJson(baseUrl, "POST", "/orders", tokWDist, {
+      customerName: "Dist Direct Customer",
+      phone: "9876543211",
+      address: "Dist Direct Addr",
+      termsAccepted: true,
+      securityTelemetry: testTelemetry,
+      items: [{ productId: wProd._id, qty: 1, sellerDiscount: 20 }],
+    })
+    assert(
+      distSelfOrderRes.status === 200 &&
+      distSelfOrderRes.data?._id &&
+      distSelfOrderRes.data.drpGrossTotal === 100 &&
+      distSelfOrderRes.data.drpNetTotal === 80,
+      `Distributor direct self-order failed: status=${distSelfOrderRes.status} body=${JSON.stringify(distSelfOrderRes.data)}`
+    )
+    createdOrderIds.push(distSelfOrderRes.data._id)
+
+    const distOrdConfirm = await reqJson(baseUrl, "PUT", `/orders/admin-approve/${distSelfOrderRes.data._id}`, tokAdmin, { note: "dist direct verify" })
+    assert(distOrdConfirm.status === 200 && distOrdConfirm.data?.order?.status === "confirmed", "Admin confirm for distributor direct order failed")
+
+    const wDistAfter = await User.findById(wDist._id).select("drpWallet userWalletAsSeller sellerWallet").lean()
+    assert(
+      wDistAfter.drpWallet === 80 &&
+      wDistAfter.userWalletAsSeller === 3 &&
+      wDistAfter.sellerWallet === 3,
+      `Expected distributor direct order credits DRP=80, DSP=3, DP=3, got ${JSON.stringify(wDistAfter)}`
+    )
+    console.log("   OK: Unified 4-wallet lock/unlock matrix & Distributor direct ordering verified!")
+
     console.log("ALL INTEGRATION CHECKS PASSED!")
   } finally {
+    if (createdUserIds.length) {
+      await WithdrawalRequest.deleteMany({ userId: { $in: createdUserIds } })
+    }
     if (createdOrderIds.length) {
       await Commission.deleteMany({ orderId: { $in: createdOrderIds } })
       await Notification.deleteMany({ orderId: { $in: createdOrderIds } })

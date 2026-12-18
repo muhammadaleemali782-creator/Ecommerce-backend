@@ -65,7 +65,7 @@ const saveCommission = async ({
   } else if (commissionType === "company_ppc") {
     if (recipient.role !== "admin") return
   } else if (commissionType === "drp") {
-    if (!["seller", "super_ds"].includes(recipient.role)) {
+    if (!["seller", "super_ds", "distributor"].includes(recipient.role)) {
       console.log(`🚫 DRP Skipped: ${recipient.name} (${recipient.role}) — DRP is strictly for DS / direct Super DS`)
       return
     }
@@ -195,18 +195,25 @@ export const resolveProductDRP = (product, settings = null) => {
   }
 }
 
+export const computeWalletAccess = (role, teamCount = 0) => ({
+  drp: ["seller", "super_ds", "distributor"].includes(role),
+  dsp: ["super_ds", "distributor"].includes(role),
+  dtp: role === "distributor" || (role === "super_ds" && teamCount > 0),
+  dp:  role === "distributor",
+})
+
 export const shapeProductForRole = (product, role, settings = null) => {
   if (!product) return product
   const obj = typeof product.toObject === "function" ? product.toObject() : { ...product }
   if (!["admin", "semi_admin"].includes(role)) delete obj.vendorBasePrice
 
-  if (["admin", "semi_admin", "seller", "super_ds"].includes(role)) {
+  if (["admin", "semi_admin", "seller", "super_ds", "distributor"].includes(role)) {
     const drp = resolveProductDRP(obj, settings)
     obj.effectiveDrpType   = drp.drpType
     obj.effectiveDrpValue  = drp.drpValue
     obj.effectiveDrpRupees = drp.drpRupees
     obj.isCustomDrp        = drp.isCustomDrp
-    if (role === "seller" || role === "super_ds") {
+    if (["seller", "super_ds", "distributor"].includes(role)) {
       obj.drpType  = drp.drpType
       obj.drpValue = drp.drpValue
     }
@@ -232,7 +239,7 @@ export const shapeProductForRole = (product, role, settings = null) => {
 export const sanitizeOrderItemsForRole = (items, role) => {
   if (!Array.isArray(items) || ["admin", "semi_admin"].includes(role)) return items
   const hidePPC = role === "seller" || role === "user"
-  const hideDRP = !["seller", "super_ds"].includes(role)
+  const hideDRP = !["seller", "super_ds", "distributor"].includes(role)
   return items.map((item) => {
     const clean = typeof item?.toObject === "function" ? item.toObject() : { ...item }
     if (hidePPC) delete clean.ppcReward
@@ -429,17 +436,20 @@ export const createPPCCommissionFromOrder = async (order) => {
     }
 
     const dsNode = sellerDoc.role === "seller" ? sellerDoc : null
-    const drpEarner = ["seller", "super_ds"].includes(sellerDoc.role) ? sellerDoc : null
+    const drpEarner = ["seller", "super_ds", "distributor"].includes(sellerDoc.role) ? sellerDoc : null
 
-    // Always pick strictly the 2 closest Super DS above (even if 100 Super DS exist in chain)
-    const directSuperDS = sellerDoc.role === "super_ds"
+    // Slot 1 (DSP): direct super_ds or distributor selling directly; else nearest upline super_ds
+    const directSuperDS = ["super_ds", "distributor"].includes(sellerDoc.role)
       ? sellerDoc
       : (["seller", "user"].includes(sellerDoc.role) && sellerDoc.parentId)
         ? await findAncestorByRole(sellerDoc.parentId, "super_ds", ["admin", "distributor"])
         : null
 
+    // Slot 2 (DTP): closest upline team parent strictly above Slot 1 (never self-double-dip)
     const parentSuperDS = directSuperDS?.parentId
-      ? await findAncestorByRole(directSuperDS.parentId, "super_ds", ["admin", "distributor"])
+      ? (sellerDoc.role === "distributor"
+          ? await findNearestInRoles(directSuperDS.parentId, ["super_ds", "distributor"], ["admin"])
+          : await findAncestorByRole(directSuperDS.parentId, "super_ds", ["admin", "distributor"]))
       : null
 
     const distributor = sellerDoc.role === "distributor"
@@ -716,6 +726,11 @@ export const getMyPPCWallet = async (req, res) => {
     )
     if (!user) return res.status(404).json({ message: "User not found" })
 
+    const teamCount = ["seller", "super_ds", "distributor"].includes(user.role)
+      ? await User.countDocuments({ parentId: user._id, isDeleted: { $ne: true } })
+      : 0
+    const walletAccess = computeWalletAccess(user.role, teamCount)
+
     const settings = await PPCSettings.getSettings()
     const rate     = Number(settings.basePPCValue || 40)
 
@@ -790,11 +805,11 @@ export const getMyPPCWallet = async (req, res) => {
     }
 
     const walletLabelFor = (h) => {
-      if (h.commissionType === "drp" || h.walletType === "drpWallet") return "DRP Cash Commission"
+      if (h.commissionType === "drp" || h.walletType === "drpWallet") return "Direct Retail Profit (DRP)"
       if (h.commissionType === "vendor" || h.walletType === "vendorWallet") return "Vendor Product Payout"
-      if (h.walletType === "userWallet") return `Direct PPC (${h.percentageShare || 50}%)`
-      if (h.walletType === "sellerWalletAsSeller") return `Team Super DS PPC (${h.percentageShare || 25}%)`
-      if (h.walletType === "sellerWallet") return `Distributor PPC (${h.percentageShare || 25}%)`
+      if (h.walletType === "userWallet") return `Direct Selling Profit (DSP - ${h.percentageShare || 33.33}%)`
+      if (h.walletType === "sellerWalletAsSeller") return `Direct Team Profit (DTP - ${h.percentageShare || 33.33}%)`
+      if (h.walletType === "sellerWallet") return `Distributorship Profit (DP - ${h.percentageShare || 33.34}%)`
       return h.walletType
     }
 
@@ -880,6 +895,8 @@ export const getMyPPCWallet = async (req, res) => {
       fullName:         user.fullName || "",
       role:             user.role,
       isVendor:         Boolean(user.isVendor),
+      teamCount,
+      walletAccess,
       totalPPCEarned:   user.totalPPCEarned || 0,
       totalWithdrawn:   user.totalWithdrawn || 0,
       drpWallet:        user.drpWallet || 0,
@@ -895,167 +912,109 @@ export const getMyPPCWallet = async (req, res) => {
       wallets: {},
     }
 
-    if (user.role === "distributor") {
-      const thresholds = settings.levelUpThresholds || { level1: 100, level2: 500, level3: 1000, level4: 5000 }
-      const levelNames = settings.levelNames || { level0: "Distributor", level1: "Senior Distributor", level2: "Gold Distributor", level3: "Platinum Distributor", level4: "Diamond Distributor" }
-      const levelRewards = settings.levelRewards || {}
-      const distSummary = buildLevelSummary(user.distributorWallet || 0, thresholds, levelNames, levelRewards, "Distributor")
+    if (["seller", "super_ds", "distributor"].includes(user.role)) {
+      const pctRound = (v) => Math.round(Number(v || 0) * 100) / 100
+      const dspPct = pctRound(avgUserPct)
+      const dtpPct = pctRound(avgSellerPct)
+      const dpPct  = pctRound(avgDistPct)
 
-      response.wallets.distributorWallet = {
-        label: "Distributor Wallet",
-        ppcCount: user.distributorWallet || 0,
-        withdrawable: false,
-        note: "Level progression ke liye — withdraw nahi ho sakta",
-        ...distSummary,
-      }
-      response.wallets.sellerWallet = {
-        label: "Seller Wallet",
-        ppcCount: user.sellerWallet || 0,
-        percentage: Math.round(avgDistPct),
-        estimatedValue: (user.sellerWallet || 0) * rate * (avgDistPct / 100),
-        withdrawable: true,
-        note: "Super DS / Network PPC sales se aaya — withdraw ho sakta hai",
-      }
-      response.wallets.royaltyWallet = {
-        label: "Royalty & Salary Cash Wallet",
+      response.wallets.drp = {
+        code: "DRP",
+        label: "Direct Retail Profit (DRP)",
+        dbField: "drpWallet",
         isCash: true,
+        unlocked: walletAccess.drp,
+        withdrawable: walletAccess.drp,
         ppcCount: 0,
-        rupeeBalance: user.royaltyWallet || 0,
-        estimatedValue: user.royaltyWallet || 0,
-        withdrawable: true,
-        note: "Lifetime Royalty Pool & Salary cash ₹ — withdraw ho sakta hai",
+        rupeeBalance: user.drpWallet || 0,
+        estimatedValue: user.drpWallet || 0,
+        unlockRequirement: "",
+        note: "Direct retail sale par seedha DRP cash ₹ balance (customer discount yahin se adjust hota hai)",
       }
-      // Preserve prior rank wallets if non-zero after single-ID upgrade
-      if ((user.userWalletAsSeller || 0) > 0) {
-        response.wallets.userWallet = {
-          label: "Prior Super DS PPC Wallet",
-          ppcCount: user.userWalletAsSeller,
-          percentage: Math.round(avgUserPct),
-          estimatedValue: user.userWalletAsSeller * rate * (avgUserPct / 100),
-          withdrawable: true,
-          note: "Pichli Super DS rank ka balance — withdraw kar sakte hain",
-        }
-      }
-      if ((user.sellerWalletAsSeller || 0) > 0) {
-        response.wallets.sellerWalletAsSeller = {
-          label: "Prior Team Super DS PPC Wallet",
-          ppcCount: user.sellerWalletAsSeller,
-          percentage: Math.round(avgSellerPct),
-          estimatedValue: user.sellerWalletAsSeller * rate * (avgSellerPct / 100),
-          withdrawable: true,
-          note: "Pichli Super DS team ka balance — withdraw kar sakte hain",
-        }
-      }
-      if ((user.drpWallet || 0) > 0) {
-        response.wallets.drpWallet = {
-          label: "Prior DRP Cash Wallet",
-          isCash: true,
-          ppcCount: 0,
-          rupeeBalance: user.drpWallet,
-          estimatedValue: user.drpWallet,
-          withdrawable: true,
-          note: "Pichli DS rank ka DRP cash ₹ — withdraw kar sakte hain",
-        }
-      }
-    } else if (user.role === "super_ds") {
-      response.wallets.userWallet = {
-        label: "Direct PPC Wallet",
+
+      response.wallets.dsp = {
+        code: "DSP",
+        label: "Direct Selling Profit (DSP)",
+        dbField: "userWalletAsSeller",
+        isCash: false,
+        unlocked: walletAccess.dsp,
+        withdrawable: walletAccess.dsp,
         ppcCount: user.userWalletAsSeller || 0,
-        percentage: Math.round(avgUserPct),
-        estimatedValue: (user.userWalletAsSeller || 0) * rate * (avgUserPct / 100),
-        withdrawable: true,
-        note: "Aapki aur aapki DS team ki sales par Super DS PPC share",
-      }
-      response.wallets.sellerWallet = {
-        label: "Team Super DS Wallet",
-        ppcCount: user.sellerWalletAsSeller || 0,
-        percentage: Math.round(avgSellerPct),
-        estimatedValue: (user.sellerWalletAsSeller || 0) * rate * (avgSellerPct / 100),
-        withdrawable: true,
-        note: "Neeche wale Super DS ki sales se mila parent PPC share",
-      }
-      response.wallets.drpWallet = {
-        label: "DRP Cash Wallet (Direct Sale)",
-        isCash: true,
-        ppcCount: 0,
-        rupeeBalance: user.drpWallet || 0,
-        estimatedValue: user.drpWallet || 0,
-        withdrawable: true,
-        note: "Direct sell par mila DRP cash ₹ (customer discount yahin se cut hota hai) + team/sales par PPC!",
-      }
-      if ((user.sellerWallet || 0) > 0) {
-        response.wallets.distBalanceWallet = {
-          label: "Prior Distributor PPC Balance",
-          ppcCount: user.sellerWallet,
-          percentage: Math.round(avgDistPct),
-          estimatedValue: user.sellerWallet * rate * (avgDistPct / 100),
-          withdrawable: true,
-          note: "Pichli Distributor rank ka PPC balance",
-        }
-      }
-      if ((user.royaltyWallet || 0) > 0) {
-        response.wallets.royaltyWallet = {
-          label: "Cash Royalty / Salary Wallet",
-          isCash: true,
-          ppcCount: 0,
-          rupeeBalance: user.royaltyWallet,
-          estimatedValue: user.royaltyWallet,
-          withdrawable: true,
-          note: "Salary / Royalty cash balance ₹",
-        }
+        percentage: dspPct,
+        estimatedValue: Math.round(((user.userWalletAsSeller || 0) * rate * (dspPct / 100)) * 100) / 100,
+        unlockRequirement: walletAccess.dsp ? "" : "Super DS rank par unlock hoga",
+        note: walletAccess.dsp
+          ? "Aapki direct selling aur direct DS team sales par milne wala PPC share"
+          : "Locked: Super DS banne par Direct Selling Profit (DSP) unlock hota hai",
       }
 
-      const totalSellerPPC = (user.userWalletAsSeller || 0) + (user.sellerWalletAsSeller || 0)
-      const thresholds   = settings.sellerLevelUpThresholds || { level1: 50, level2: 200, level3: 500, level4: 2000 }
-      const levelNames   = settings.sellerLevelNames || { level0: "Super DS", level1: "Silver Seller", level2: "Gold Seller", level3: "Platinum Seller", level4: "Diamond Seller" }
-      const levelRewards = settings.sellerLevelRewards || {}
-      response.totalSellerPPC = totalSellerPPC
-      response.unifiedSellerReward = buildLevelSummary(totalSellerPPC, thresholds, levelNames, levelRewards, "Super DS")
-      response.sellerLevelUpThresholds = thresholds
-      response.sellerLevelNames        = levelNames
-      response.sellerLevelRewards      = levelRewards
-    } else if (user.role === "seller") {
-      // DS earns DRP cash ONLY (no new PPC income)
-      response.wallets.drpWallet = {
-        label: "DRP Cash Wallet (Direct Seller)",
-        isCash: true,
-        ppcCount: 0,
-        rupeeBalance: user.drpWallet || 0,
-        estimatedValue: user.drpWallet || 0,
-        withdrawable: true,
-        note: "Direct Seller (DS) ko har sale par DRP cash ₹ milta hai (Super DS banne par PPC shuru hota hai)",
+      response.wallets.dtp = {
+        code: "DTP",
+        label: "Direct Team Profit (DTP)",
+        dbField: "sellerWalletAsSeller",
+        isCash: false,
+        unlocked: walletAccess.dtp,
+        withdrawable: walletAccess.dtp,
+        ppcCount: user.sellerWalletAsSeller || 0,
+        percentage: dtpPct,
+        estimatedValue: Math.round(((user.sellerWalletAsSeller || 0) * rate * (dtpPct / 100)) * 100) / 100,
+        unlockRequirement: walletAccess.dtp
+          ? ""
+          : (user.role === "super_ds"
+              ? "Apne niche kam se kam 1 team member add hone par unlock hoga"
+              : "Super DS + Team ya Distributor rank par unlock hoga"),
+        note: walletAccess.dtp
+          ? "Aapki direct team ki sales par milne wala team PPC profit"
+          : (user.role === "super_ds"
+              ? "Locked: Team me pehla member join hote hi auto-unlock ho jayega"
+              : "Locked: Super DS + Team ya Distributor banne par unlock hoga"),
       }
-      // Show prior PPC / Royalty balances only if non-zero (after downgrade)
-      if ((user.userWalletAsSeller || 0) > 0) {
-        response.wallets.userWallet = {
-          label: "Prior PPC Wallet",
-          ppcCount: user.userWalletAsSeller,
-          percentage: Math.round(avgUserPct),
-          estimatedValue: user.userWalletAsSeller * rate * (avgUserPct / 100),
-          withdrawable: true,
-          note: "Pichli rank ka bacha hua PPC balance — withdraw ho sakta hai",
-        }
+
+      response.wallets.dp = {
+        code: "DP",
+        label: "Distributorship Profit (DP)",
+        dbField: "sellerWallet",
+        royaltyDbField: "royaltyWallet",
+        royaltyRupees: user.royaltyWallet || 0,
+        isCash: false,
+        unlocked: walletAccess.dp,
+        withdrawable: walletAccess.dp,
+        ppcCount: user.sellerWallet || 0,
+        percentage: dpPct,
+        estimatedValue: Math.round(((user.sellerWallet || 0) * rate * (dpPct / 100)) * 100) / 100,
+        unlockRequirement: walletAccess.dp ? "" : "Distributor rank achieve karne par unlock hoga",
+        note: walletAccess.dp
+          ? "Distributor network PPC share + Lifetime Royalty & Salary cash payout"
+          : "Locked: Distributor banne par Distributorship Profit (DP) unlock hoga",
       }
-      if ((user.sellerWalletAsSeller || 0) > 0) {
-        response.wallets.sellerWallet = {
-          label: "Prior Team PPC Wallet",
-          ppcCount: user.sellerWalletAsSeller,
-          percentage: Math.round(avgSellerPct),
-          estimatedValue: user.sellerWalletAsSeller * rate * (avgSellerPct / 100),
-          withdrawable: true,
-          note: "Pichli rank ka bacha hua team PPC balance",
+
+      if (user.role === "distributor") {
+        const thresholds   = settings.levelUpThresholds || { level1: 100, level2: 500, level3: 1000, level4: 5000 }
+        const levelNames   = settings.levelNames || { level0: "Distributor", level1: "Senior Distributor", level2: "Gold Distributor", level3: "Platinum Distributor", level4: "Diamond Distributor" }
+        const levelRewards = settings.levelRewards || {}
+        response.distributorLevelProgression = buildLevelSummary(
+          user.distributorWallet || 0,
+          thresholds,
+          levelNames,
+          levelRewards,
+          "Distributor"
+        )
+      } else {
+        const totalSellerPPC = (user.userWalletAsSeller || 0) + (user.sellerWalletAsSeller || 0)
+        const thresholds   = settings.sellerLevelUpThresholds || { level1: 50, level2: 200, level3: 500, level4: 2000 }
+        const levelNames   = settings.sellerLevelNames || {
+          level0: user.role === "super_ds" ? "Super DS" : "Direct Seller",
+          level1: "Silver Seller",
+          level2: "Gold Seller",
+          level3: "Platinum Seller",
+          level4: "Diamond Seller",
         }
-      }
-      if ((user.royaltyWallet || 0) > 0) {
-        response.wallets.royaltyWallet = {
-          label: "Cash Salary / Royalty Wallet",
-          isCash: true,
-          ppcCount: 0,
-          rupeeBalance: user.royaltyWallet,
-          estimatedValue: user.royaltyWallet,
-          withdrawable: true,
-          note: "Earned cash ₹ — withdraw ho sakta hai",
-        }
+        const levelRewards = settings.sellerLevelRewards || {}
+        response.totalSellerPPC          = totalSellerPPC
+        response.unifiedSellerReward     = buildLevelSummary(totalSellerPPC, thresholds, levelNames, levelRewards, user.role === "super_ds" ? "Super DS" : "Direct Seller")
+        response.sellerLevelUpThresholds = thresholds
+        response.sellerLevelNames        = levelNames
+        response.sellerLevelRewards      = levelRewards
       }
     }
 

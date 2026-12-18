@@ -290,13 +290,13 @@ router.post("/update", auth, allowRoles("admin", "semi_admin"), async (req, res)
 /* ── GET /api/ppc-settings/ledger — Full statement history for logged-in user ── */
 const describeSlot = (r) => {
   const pt = r.positionType || "direct"
-  if (pt === "company_direct") return { slotLabel: "Slot 1: Direct Super DS (Unclaimed)", reason: "Order ke waqt seller/buyer ke upar koi Super DS active nahi tha, isliye ye hissa Company Account me gaya." }
-  if (pt === "company_parent") return { slotLabel: "Slot 2: 2nd Super DS (Unclaimed)", reason: "Upline me 2nd Super DS absent tha, isliye ye hissa Company Account me gaya." }
-  if (pt === "company_distributor") return { slotLabel: "Slot 3: Distributor (Unclaimed)", reason: "Upline me koi Distributor absent tha, isliye ye hissa Company Account me gaya." }
-  if (pt === "direct") return { slotLabel: "Slot 1: Direct Super DS", reason: "Buyer/seller ke upar sabse nazdeeki active Super DS ko mila." }
-  if (pt === "parent") return { slotLabel: "Slot 2: 2nd Super DS", reason: "Upline me doosre Super DS ko team commission mila." }
-  if (pt === "distributor") return { slotLabel: "Slot 3: Distributor", reason: "Upline Network Distributor ko distributor share mila." }
-  if (pt === "ds_drp") return { slotLabel: "Seller DRP Cash", reason: "Direct sale par cash DRP commission seedha seller/Super DS ke DRP Wallet me gaya." }
+  if (pt === "company_direct") return { slotLabel: "Slot 1: Direct Selling Profit (Unclaimed)", reason: "Order ke waqt buyer/seller par DSP unlocked Super DS/Distributor absent tha, isliye ye hissa Company Account me gaya." }
+  if (pt === "company_parent") return { slotLabel: "Slot 2: Direct Team Profit (Unclaimed)", reason: "Upline me team parent (DTP) absent tha, isliye ye hissa Company Account me gaya." }
+  if (pt === "company_distributor") return { slotLabel: "Slot 3: Distributorship Profit (Unclaimed)", reason: "Upline me koi Distributor absent tha, isliye ye hissa Company Account me gaya." }
+  if (pt === "direct") return { slotLabel: "Direct Selling Profit (DSP) · Slot 1", reason: "Buyer/seller ko direct sale par Direct Selling Profit (DSP) mila." }
+  if (pt === "parent") return { slotLabel: "Direct Team Profit (DTP) · Slot 2", reason: "Upline team parent ko Direct Team Profit (DTP) mila." }
+  if (pt === "distributor") return { slotLabel: "Distributorship Profit (DP) · Slot 3", reason: "Upline Network Distributor ko Distributorship Profit (DP) share mila." }
+  if (pt === "ds_drp") return { slotLabel: "Direct Retail Profit (DRP) Cash", reason: "Direct sale par net cash Direct Retail Profit (DRP) seedha seller/member ke DRP Wallet me gaya." }
   if (pt === "vendor_payout") return { slotLabel: "Vendor Product Cost", reason: "Product owner (Vendor) ko base price payout mila." }
   return { slotLabel: pt, reason: "" }
 }
